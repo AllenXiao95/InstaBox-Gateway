@@ -3,7 +3,8 @@
 /artifacts/
 /reports/
 /docs/
-/tests/
+/tests/*
+!/tests/test_*.py
 /verify_*.py
 /CODEX_PROMPT.md
 /GATEWAY.md

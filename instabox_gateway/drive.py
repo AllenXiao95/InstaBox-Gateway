@@ -20,6 +20,8 @@ import urllib.parse
 import urllib.request
 
 from .errors import GatewayError
+from .files import previous_submission, submission_key
+from .tasks import Monitor
 from .gateway import fields, require, text
 from .store import now
 from .upstream import NoRedirect, Upstream
@@ -43,6 +45,11 @@ def drive_id(value):
     return value
 
 
+def writable_folder(metadata, *, before_consent=False):
+    require(metadata["mimeType"] == FOLDER and metadata.get("capabilities", {}).get("canAddChildren"), "drive_folder_not_writable", 403)
+    require(before_consent or metadata.get("isAppAuthorized") is True, "drive_folder_authorization_required", 403)
+
+
 class GoogleHTTP:
     def __init__(self):
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler(Upstream().proxies), NoRedirect())
@@ -54,6 +61,7 @@ class GoogleHTTP:
         if token:
             headers["Authorization"] = "Bearer " + token
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        outcome = "FAILED" if method == "GET" else "UNKNOWN"
         try:
             response = self.opener.open(request, timeout=60)
             if stream:
@@ -75,22 +83,24 @@ class GoogleHTTP:
                     return b"", exc.headers
             exc.close()
             code = {401: "drive_reconnect_required", 403: "drive_permission_denied", 404: "drive_file_missing", 429: "drive_rate_limited"}.get(status, "drive_request_failed")
-            raise GatewayError(code, 502, outcome="UNKNOWN" if method != "GET" else "FAILED", upstream_status=status) from None
+            raise GatewayError(code, 502, outcome=outcome, upstream_status=status) from None
         except (OSError, urllib.error.URLError, http.client.HTTPException):
-            raise GatewayError("drive_network_error", 502, outcome="UNKNOWN" if method != "GET" else "FAILED") from None
+            raise GatewayError("drive_network_error", 502, outcome=outcome) from None
         except (ValueError, UnicodeError):
             raise GatewayError("drive_invalid_response", 502) from None
 
 
-class Drive:
+class Drive(Monitor):
+    kind = "drive_import"
+    thread_name = "igw-drive-import"
+    period = 1
+    join_timeout = 90
+
     def __init__(self, gateway):
-        self.g = gateway
+        super().__init__(gateway)
         self.http = GoogleHTTP()
-        self.lock = threading.RLock()
         self.pending = None
         self.oauth_status = "idle"
-        self.stop_event = threading.Event()
-        self.thread = None
         self.configuration_error = None
         # Maintainers can provision the app identity once, outside the checkout.
         # Existing encrypted configuration always wins; never rotate a live client.
@@ -98,7 +108,7 @@ class Drive:
         if application_client and not self._secret("config"):
             try:
                 path = Path(application_client).expanduser().resolve(strict=True)
-                require(not any((p / ".git").exists() for p in (path.parent, *path.parents)),
+                require(not any((p / ".git").exists() for p in path.parents),
                         "drive_config_must_be_outside_repository")
                 require(path.stat().st_size <= 65536, "drive_invalid_application_config")
                 self.configure(read_private(path), source="application")
@@ -115,16 +125,14 @@ class Drive:
         self.g.store.put("drive_secret", key, self.g.store.encrypt(json.dumps(value), "drive." + key))
 
     def status(self):
-        connection = self._secret("connection")
-        pending = self.pending
+        connection = self._secret("connection") or {}
         configured = self._secret("config") is not None
         metadata = self.g.store.get("drive_config", "source") or {}
         return dict(configured=configured, connected=bool(connection),
                     configurationSource=metadata.get("source", "custom") if configured else "missing",
                     configurationError=self.configuration_error,
-                    authorizationExpiresAt=pending["expiresAt"] if pending else None,
-                    connectionId=connection["id"] if connection else None,
-                    user=connection.get("user") if connection else None,
+                    authorizationExpiresAt=(self.pending or {}).get("expiresAt"),
+                    connectionId=connection.get("id"), user=connection.get("user"),
                     uploadEnabled=bool(connection and (WRITE in connection["scopes"] or connection.get("uploadTokens"))),
                     oauthStatus=self.oauth_status, maxFileBytes=None)
 
@@ -155,8 +163,7 @@ class Drive:
             if folder:
                 drive_id(folder)
                 require(connection, "drive_reconnect_required", 409)
-                metadata = self.metadata(folder, connection["id"])
-                require(metadata["mimeType"] == FOLDER and metadata.get("capabilities", {}).get("canAddChildren"), "drive_folder_not_writable", 403)
+                writable_folder(self.metadata(folder, connection["id"]), before_consent=True)
             verifier, state = secrets.token_urlsafe(48), secrets.token_urlsafe(32)
             scopes = [WRITE] if folder else [READ, WRITE] if body.get("allowUpload") else [READ]
             class Callback(BaseHTTPRequestHandler):
@@ -171,8 +178,7 @@ class Drive:
                              and len(query.get("state", [])) == 1
                              and hmac.compare_digest(query["state"][0].encode(), state.encode()))
                     if not valid:
-                        self.send_error(400)
-                        return
+                        return self.send_error(400)
                     self.server.callback = query
                     nonce = secrets.token_hex(16)
                     page = ("<!doctype html><html lang=en><meta charset=utf-8><meta name=referrer content=no-referrer>"
@@ -222,27 +228,26 @@ class Drive:
                                       code_verifier=attempt["verifier"], grant_type="authorization_code"))
             scopes = tokens.get("scope", " ".join(attempt["scopes"])).split()
             require((WRITE if attempt["folder"] else READ) in scopes, "drive_read_scope_required", 409)
-            user, _ = self.http.request("https://www.googleapis.com/drive/v3/about?fields=user", token=tokens["access_token"])
-            require(isinstance(user.get("user"), dict) and user["user"].get("permissionId"), "drive_invalid_response", 502)
+            about, _ = self.http.request("https://www.googleapis.com/drive/v3/about?fields=user", token=tokens["access_token"])
+            user = about.get("user")
+            require(isinstance(user, dict) and user.get("permissionId"), "drive_invalid_response", 502)
             with self.lock:
-                if self.pending is attempt:
-                    if attempt["folder"]:
-                        connection = self._secret("connection")
-                        require(connection and connection["id"] == attempt["connectionId"], "drive_connection_changed", 409)
-                        require(user["user"]["permissionId"] == connection["user"]["permissionId"], "drive_google_account_mismatch", 409)
-                        require(query.get("picked_file_ids") == [attempt["folder"]], "drive_folder_selection_mismatch", 409)
-                        connection["uploadTokens"] = tokens
-                        self._save_secret("connection", connection)
-                        self.select(dict(fileId=attempt["folder"], access="upload"))
-                    else:
-                        self._save_secret("connection", dict(id="gc_" + secrets.token_hex(12), user=user["user"], scopes=scopes, **tokens))
-                    self.oauth_status = "connected"
-        except GatewayError as exc:
+                if self.pending is not attempt:
+                    return
+                if attempt["folder"]:
+                    connection = self._secret("connection")
+                    require(connection and connection["id"] == attempt["connectionId"], "drive_connection_changed", 409)
+                    require(user["permissionId"] == connection["user"]["permissionId"], "drive_google_account_mismatch", 409)
+                    require(query.get("picked_file_ids") == [attempt["folder"]], "drive_folder_selection_mismatch", 409)
+                    connection["uploadTokens"] = tokens
+                    self._save_secret("connection", connection)
+                    self.select(dict(fileId=attempt["folder"], access="upload"))
+                else:
+                    self._save_secret("connection", dict(id="gc_" + secrets.token_hex(12), user=user, scopes=scopes, **tokens))
+                self.oauth_status = "connected"
+        except Exception as exc:
             if self.pending is attempt:
-                self.oauth_status = exc.code
-        except Exception:
-            if self.pending is attempt:
-                self.oauth_status = "drive_authorization_failed"
+                self.oauth_status = exc.code if isinstance(exc, GatewayError) else "drive_authorization_failed"
         finally:
             server.server_close()
             with self.lock:
@@ -313,8 +318,7 @@ class Drive:
         require(metadata["mimeType"] != SHORTCUT, "drive_shortcut_unsupported")
         if access == "upload":
             require(WRITE in connection["scopes"] or connection.get("uploadTokens"), "drive_upload_scope_required", 403)
-            require(metadata["mimeType"] == FOLDER and metadata.get("capabilities", {}).get("canAddChildren"), "drive_folder_not_writable", 403)
-            require(metadata.get("isAppAuthorized") is True, "drive_folder_authorization_required", 403)
+            writable_folder(metadata)
         row = dict(id="gs_" + secrets.token_hex(12), connectionId=connection["id"], fileId=metadata["id"],
                    name=metadata["name"], mimeType=metadata["mimeType"], access=access, createdAt=now())
         self.g.store.put("drive_selection", row["id"], row)
@@ -371,21 +375,26 @@ class Drive:
         except (OSError, http.client.HTTPException):
             raise GatewayError("drive_download_interrupted", 502) from None
 
-    @contextmanager
-    def stage(self, source, length=None):
-        # Private temporary staging permits validation and resumable re-submission
-        # without buffering whole files. No arbitrary file-size policy is applied.
+    def _check_space(self, length):
         if length is not None:
             require(shutil.disk_usage(self.g.store.directory).free >= length, "drive_no_space", 507)
+
+    def _copy(self, reader, staged):
+        while True:
+            require(not self.stop_event.is_set(), "gateway_interrupted", 409)
+            chunk = reader.read(CHUNK)
+            if not chunk:
+                return
+            staged.write(chunk)
+
+    @contextmanager
+    def stage(self, source, length=None):
+        # Private staging supports resumable uploads without buffering whole files.
+        self._check_space(length)
         reader = source if isinstance(source, FileBody) else FileBody(source, length)
         try:
             with tempfile.TemporaryFile(dir=self.g.store.directory) as staged:
-                while True:
-                    require(not self.stop_event.is_set(), "gateway_interrupted", 409)
-                    chunk = reader.read(CHUNK)
-                    if not chunk:
-                        break
-                    staged.write(chunk)
+                self._copy(reader, staged)
                 staged.seek(0)
                 yield staged, reader
         except OSError:
@@ -396,31 +405,25 @@ class Drive:
         return {k: v for k, v in row.items() if k != "encryptedSession"}
 
     def upload(self, selection_id, name, data, key):
-        require(isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_-]{8,100}", key), "submission_id_required")
+        submission_key(key)
         self.selection(selection_id, "upload")
         name = text(name, 240)
         require(name not in (".", "..") and not any(c in name for c in "/\\\r\n"), "drive_invalid_name")
-        source = io.BytesIO(data) if isinstance(data, bytes) else data
-        length = len(data) if isinstance(data, bytes) else data.length
-        with self.stage(source, length) as (staged, reader):
-            digest = reader.sha256.hexdigest()
-            with self.lock:
-                previous = next((u for u in self.g.store.rows("drive_upload") if u["submissionId"] == key), None)
-                if previous:
-                    require((previous["selectionId"], previous["name"], previous["sha256"]) == (selection_id, name, digest), "idempotency_conflict", 409)
-                    if previous["status"] == "verified" or not previous.get("encryptedSession"):
-                        return self.public_upload(previous)
-                return self._upload(selection_id, name, staged, reader, key, previous)
+        source, length = (io.BytesIO(data), len(data)) if isinstance(data, bytes) else (data, data.length)
+        with self.stage(source, length) as (staged, reader), self.lock:
+            previous = previous_submission(self.g.store.rows("drive_upload"), key, selectionId=selection_id,
+                                           name=name, sha256=reader.sha256.hexdigest())
+            if previous and (previous["status"] == "verified" or not previous.get("encryptedSession")):
+                return self.public_upload(previous)
+            return self._upload(selection_id, name, staged, reader, key, previous)
 
     def _upload(self, selection_id, name, staged, reader, key, previous):
         selection = self.selection(selection_id, "upload")
         parent = self.metadata(selection["fileId"], selection["connectionId"])
-        require(parent["mimeType"] == FOLDER and parent.get("capabilities", {}).get("canAddChildren"), "drive_folder_not_writable", 403)
-        require(parent.get("isAppAuthorized") is True, "drive_folder_authorization_required", 403)
+        writable_folder(parent)
         length = reader.transferred
-        if previous:
-            row = previous
-        else:
+        row = previous
+        if not row:
             ids, _ = self.request("drive/v3/files/generateIds", query=dict(count=1, space="drive", type="files"), connection_id=selection["connectionId"], write=True)
             require(isinstance(ids.get("ids"), list) and len(ids["ids"]) == 1, "drive_invalid_response", 502)
             row = dict(id="du_" + secrets.token_hex(12), fileId=drive_id(ids["ids"][0]), selectionId=selection_id,
@@ -428,7 +431,6 @@ class Drive:
                        sha256=reader.sha256.hexdigest(), md5=reader.md5.hexdigest(), submissionId=key, status="sending", createdAt=now())
             self.g.store.put("drive_upload", row["id"], row)
         try:
-            offset, completed = 0, False
             if previous:
                 location = self.g.store.decrypt(row["encryptedSession"], "drive.upload." + row["id"])
             else:
@@ -443,34 +445,29 @@ class Drive:
             self.g.store.put("drive_upload", row["id"], row)
 
             def send(data, content_range):
-                return self.request(url.path.lstrip("/"), query=dict(urllib.parse.parse_qsl(url.query)), method="PUT", raw=True,
-                                    incomplete=True, connection_id=selection["connectionId"], write=True, data=data,
-                                    headers={"Content-Type": "application/octet-stream", "Content-Length": str(len(data)), "Content-Range": content_range})[1]
-
-            def received(headers):
-                value = headers.get("Range")
+                _, reply = self.request(url.path.lstrip("/"), query=dict(urllib.parse.parse_qsl(url.query)), method="PUT", raw=True,
+                                        incomplete=True, connection_id=selection["connectionId"], write=True, data=data,
+                                        headers={"Content-Type": "application/octet-stream", "Content-Length": str(len(data)),
+                                                 "Content-Range": content_range})
+                if reply.get("X-IGW-Response-Status", "200") in ("200", "201"):
+                    return True, length
+                value = reply.get("Range")
                 require(value is None or re.fullmatch(r"bytes=0-[0-9]+", value), "drive_invalid_upload_range", 502)
-                return int(value.split("-")[1]) + 1 if value else 0
+                return False, int(value.split("-")[1]) + 1 if value else 0
 
-            if previous:
-                headers = send(b"", "bytes */" + str(length))
-                completed = headers.get("X-IGW-Response-Status", "200") in ("200", "201")
-                offset = length if completed else received(headers)
-                require(0 <= offset <= length, "drive_invalid_upload_range", 502)
-            sent = False
-            while not completed and (offset < length or not sent):
+            completed, offset = send(b"", f"bytes */{length}") if previous else (False, 0)
+            require(0 <= offset <= length, "drive_invalid_upload_range", 502)
+            while not completed:
                 require(not self.stop_event.is_set(), "gateway_interrupted", 409)
                 staged.seek(offset)
                 chunk = staged.read(min(1024 * 1024, length - offset))
                 content_range = f"bytes {offset}-{offset+len(chunk)-1}/{length}" if length else "bytes */0"
-                headers = send(chunk, content_range)
-                completed = headers.get("X-IGW-Response-Status", "200") in ("200", "201")
-                acknowledged = length if completed else received(headers)
+                completed, acknowledged = send(chunk, content_range)
                 require(completed or offset < acknowledged <= offset + len(chunk), "drive_invalid_upload_range", 502)
-                offset, sent = acknowledged, True
+                offset = acknowledged
                 row.update(uploadedBytes=offset, status="sending")
                 self.g.store.put("drive_upload", row["id"], row)
-            require(completed, "drive_upload_incomplete", 502)
+                require(completed or offset < length, "drive_upload_incomplete", 502)
             return self.verify_upload(row["id"])
         except GatewayError as exc:
             row.update(status="unknown", error=exc.code)
@@ -491,31 +488,29 @@ class Drive:
         return self.public_upload(row)
 
     def start_monitor(self):
-        for row in self.g.store.rows("drive_upload"):
-            if row["status"] == "sending":
-                row.update(status="unknown", error="gateway_interrupted")
-                self.g.store.put("drive_upload", row["id"], row)
-        for row in self.g.store.rows("drive_import"):
-            if row["status"] == "running":
-                row.update(status="blocked", error="gateway_interrupted")
-                self.g.store.put("drive_import", row["id"], row)
-        self.thread = threading.Thread(target=self._monitor, name="igw-drive-import", daemon=True)
-        self.thread.start()
+        for kind, active, stopped in (("drive_upload", "sending", "unknown"), (self.kind, "running", "blocked")):
+            for row in self.g.store.rows(kind):
+                if row["status"] == active:
+                    row.update(status=stopped, error="gateway_interrupted")
+                    self.g.store.put(kind, row["id"], row)
+        super().start_monitor()
 
     def close(self):
-        self.stop_event.set()
         self.pending = None
-        if self.thread:
-            self.thread.join(timeout=90)
+        super().close()
+
+    def _poll(self, row):
+        if row["status"] == "pending":
+            self._run(row)
 
     def submit(self, body, key):
         fields(body, ("selectionId", "workspaceId"))
-        require(isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_-]{8,100}", key), "submission_id_required")
+        submission_key(key)
         with self.lock:
-            for previous in self.g.store.rows("drive_import"):
-                if previous["submissionId"] == key:
-                    require(all(previous[k] == body.get(k) for k in ("selectionId", "workspaceId")), "idempotency_conflict", 409)
-                    return previous
+            previous = previous_submission(self.g.store.rows(self.kind), key, selectionId=body.get("selectionId"),
+                                           workspaceId=body.get("workspaceId"))
+            if previous:
+                return previous
             selection = self.selection(body.get("selectionId"))
             workspace = self.g.workspaces.get(body.get("workspaceId"))
             self.g.workspaces.probe(workspace)
@@ -525,12 +520,12 @@ class Drive:
                        workspaceId=workspace["id"], bindingId=workspace["bindingId"], machineId=binding["machineId"],
                        accountId=binding["accountId"], destination="inputs/google-drive/" + ident, submissionId=key,
                        status="pending", verification="not_requested", createdAt=now(), files=[], planned=False)
-            self.g.store.put("drive_import", ident, row)
+            self.g.store.put(self.kind, ident, row)
             return row
 
     def control(self, ident, action):
         with self.lock:
-            row = self.g.store.get("drive_import", ident)
+            row = self.g.store.get(self.kind, ident)
             require(row, "task_not_found", 404)
             if action == "cancel":
                 row["cancelRequested"] = True
@@ -543,28 +538,88 @@ class Drive:
                 row.update(status="pending", cancelRequested=False)
                 row.pop("error", None)
                 self.g.store.delete("task_event", ident)
-            self.g.store.put("drive_import", ident, row)
+            self.g.store.put(self.kind, ident, row)
             return row
-
-    def _monitor(self):
-        while not self.stop_event.is_set():
-            for row in self.g.store.rows("drive_import"):
-                if self.stop_event.is_set():
-                    return
-                if row["status"] == "pending":
-                    self._run(row)
-                elif row["status"] in ("succeeded", "failed", "blocked", "cancelled"):
-                    self.g.tasks.notify(row)
-            self.stop_event.wait(1)
 
     def _checkpoint(self, row):
         with self.lock:
-            current = self.g.store.get("drive_import", row["id"])
+            current = self.g.store.get(self.kind, row["id"])
             require(not current.get("cancelRequested"), "drive_import_cancelled", 409)
             require(not self.stop_event.is_set(), "gateway_interrupted", 409)
             self.selection(row["selectionId"])
             row["cancelRequested"] = current.get("cancelRequested", False)
-            self.g.store.put("drive_import", row["id"], row)
+            self.g.store.put(self.kind, row["id"], row)
+
+    def _plan(self, row, selection):
+        pending = [(selection["fileId"], "")]
+        files, directories, seen = [], [], set()
+        while pending:
+            self._checkpoint(row)
+            ident, prefix = pending.pop()
+            require(ident not in seen and len(seen) < 10000, "drive_tree_limit", 409)
+            seen.add(ident)
+            metadata = self.selected_file(selection, ident)
+            name = re.sub(r"[^\w. -]", "_", metadata["name"]).strip(" .")[:64] or "file"
+            path = prefix + name + "--" + ident
+            if metadata["mimeType"] != FOLDER:
+                extension = EXPORTS.get(metadata["mimeType"], ("", ""))[1]
+                files.append(dict(fileId=ident, path=path + extension, status="pending", source=metadata))
+                continue
+            directories.append(path)
+            page = None
+            while True:
+                listing = self.files(ident, page, connection_id=row["connectionId"])
+                pending.extend((drive_id(f["id"]), path + "/") for f in listing["files"])
+                require(len(pending) + len(seen) <= 10000, "drive_tree_limit", 409)
+                page = listing.get("nextPageToken")
+                if not page:
+                    break
+        row.update(files=files, directories=directories, planned=True)
+        self._checkpoint(row)
+
+    def _snapshot(self, row, workspace):
+        root = workspace["remoteRoot"] + "/" + row["destination"]
+
+        def resolve(name):
+            target, path = self.g.workspaces.file_path(workspace["id"], row["destination"] + "/" + name)
+            require(path == root + "/" + name, "drive_destination_conflict", 409)
+            return target, path
+
+        def run(script, *args, **options):
+            return self.g.workspaces.execute(workspace["id"], dict(argv=["python3", "-c", script, *args], **options))
+
+        result = run(PREPARE, root, row["id"], stdin=json.dumps(row.get("directories", [])))
+        require(result["outcome"] == "SUCCEEDED", "drive_destination_conflict", 409)
+        for entry in row["files"]:
+            self._checkpoint(row)
+            target, path = resolve(entry["path"])
+            result = run(CHECK_FILE, path, timeoutSeconds=120)
+            require(result["outcome"] == "SUCCEEDED" and not result["result"]["truncated"], "drive_destination_check_failed", 502)
+            existing = json.loads(result["result"]["stdout"])
+            if existing["exists"]:
+                require(entry.get("sha256") and entry["sha256"] == existing["sha256"], "drive_destination_conflict", 409)
+                entry["status"] = "verified"
+                continue
+            require(not existing["partExists"] or entry.get("sha256"), "drive_destination_conflict", 409)
+            _, part = resolve(entry["path"] + ".part")
+            if not existing["partExists"] or existing["partSha256"] != entry.get("sha256"):
+                with tempfile.TemporaryFile(dir=self.g.store.directory) as staged:
+                    with self.content(row["selectionId"], entry["fileId"]) as (metadata, reader):
+                        require(metadata["file"].get("version") == entry["source"].get("version"), "drive_source_changed", 409)
+                        self._check_space(metadata["bytes"])
+                        self._copy(reader, staged)
+                    length = staged.tell()
+                    entry.update(sha256=metadata["sha256"], bytes=length, mimeType=metadata["mimeType"], status="sending")
+                    self._checkpoint(row)
+                    require(run(CHECK_SPACE, part, str(length))["outcome"] == "SUCCEEDED", "drive_no_space", 507)
+                    staged.seek(0)
+                    self.g.upload(target, part, staged, length)
+            result = run(CHECK_FILE, path, entry["sha256"], timeoutSeconds=120)
+            require(result["outcome"] == "SUCCEEDED", "drive_publish_failed", 502)
+            entry["status"] = "verified"
+            self._checkpoint(row)
+        manifest = {k: row[k] for k in ("id", "selectionId", "files")}
+        self.g.file(*resolve("manifest.json"), json.dumps(manifest).encode())
 
     def _run(self, row):
         try:
@@ -574,124 +629,51 @@ class Drive:
             workspace = self.g.workspaces.get(row["workspaceId"])
             require(workspace["bindingId"] == row["bindingId"], "workspace_target_conflict", 409)
             if not row["planned"]:
-                pending = [(selection["fileId"], "")]
-                found, directories, seen = [], [], set()
-                while pending:
-                    self._checkpoint(row)
-                    ident, prefix = pending.pop()
-                    require(ident not in seen and len(seen) < 10000, "drive_tree_limit", 409)
-                    seen.add(ident)
-                    metadata = self.selected_file(selection, ident)
-                    safe_name = re.sub(r"[^\w. -]", "_", metadata["name"], flags=re.UNICODE).strip(" .")[:64] or "file"
-                    segment = safe_name + "--" + ident
-                    if metadata["mimeType"] == FOLDER:
-                        directories.append(prefix + segment)
-                        page = None
-                        while True:
-                            listing = self.files(ident, page, connection_id=row["connectionId"])
-                            pending.extend((drive_id(f["id"]), prefix + segment + "/") for f in listing["files"])
-                            require(len(pending) + len(seen) <= 10000, "drive_tree_limit", 409)
-                            page = listing.get("nextPageToken")
-                            if not page:
-                                break
-                    else:
-                        extension = EXPORTS.get(metadata["mimeType"], ("", ""))[1]
-                        found.append(dict(fileId=ident, path=prefix + segment + extension, status="pending", source=metadata))
-                row.update(files=found, directories=directories, planned=True)
-                self._checkpoint(row)
-            destination = row["destination"]
-            # Exclusive job directory and ownership marker allow safe reconciliation.
-            target = {"bindingId": row["bindingId"]}
-            script = """import json,os,pathlib,sys
-p=pathlib.Path(sys.argv[1]); owner=sys.argv[2]
-for d in (p.parent.parent,p.parent):
- assert d.resolve()==d
- d.mkdir(exist_ok=True)
-assert p.resolve()==p
-if p.exists():
- assert (p/'.owner').read_text()==owner
-else:
- p.mkdir(); (p/'.owner').write_text(owner)
-for relative in json.load(sys.stdin):
- d=p/relative
- assert d.resolve()==d
- d.mkdir(parents=True,exist_ok=True)
-"""
-            result = self.g.workspaces.execute(workspace["id"], dict(argv=["python3", "-c", script, workspace["remoteRoot"] + "/" + destination, row["id"]], stdin=json.dumps(row.get("directories", []))))
-            require(result["outcome"] == "SUCCEEDED", "drive_destination_conflict", 409)
-            for entry in row["files"]:
-                self._checkpoint(row)
-                relative = destination + "/" + entry["path"]
-                target, absolute = self.g.workspaces.file_path(workspace["id"], relative)
-                require(absolute == workspace["remoteRoot"] + "/" + relative, "drive_destination_conflict", 409)
-                # Existing files must match recorded evidence; never overwrite them.
-                inspect = """import hashlib,json,pathlib,sys
-p=pathlib.Path(sys.argv[1]); part=p.with_name(p.name+'.part')
-def sha(path):
- if not path.is_file() or path.is_symlink(): return None
- h=hashlib.sha256()
- with path.open('rb') as f:
-  while True:
-   b=f.read(1048576)
-   if not b: break
-   h.update(b)
- return h.hexdigest()
-print(json.dumps(dict(exists=p.exists(),sha256=sha(p),partExists=part.exists(),partSha256=sha(part))))
-"""
-                result = self.g.workspaces.execute(workspace["id"], dict(argv=["python3", "-c", inspect, absolute], timeoutSeconds=120))
-                require(result["outcome"] == "SUCCEEDED" and not result["result"]["truncated"], "drive_destination_check_failed", 502)
-                existing = json.loads(result["result"]["stdout"])
-                if existing["exists"]:
-                    require(entry.get("sha256") and entry["sha256"] == existing["sha256"], "drive_destination_conflict", 409)
-                    entry["status"] = "verified"
-                    continue
-                require(not existing["partExists"] or entry.get("sha256"), "drive_destination_conflict", 409)
-                part = absolute + ".part"
-                _, checked_part = self.g.workspaces.file_path(workspace["id"], relative + ".part")
-                require(checked_part == part, "drive_destination_conflict", 409)
-                if not existing["partExists"] or existing["partSha256"] != entry.get("sha256"):
-                    with tempfile.TemporaryFile(dir=self.g.store.directory) as staged:
-                        with self.content(row["selectionId"], entry["fileId"]) as (metadata, reader):
-                            require(metadata["file"].get("version") == entry["source"].get("version"), "drive_source_changed", 409)
-                            if metadata["bytes"] is not None:
-                                require(shutil.disk_usage(self.g.store.directory).free >= metadata["bytes"], "drive_no_space", 507)
-                            while True:
-                                require(not self.stop_event.is_set(), "gateway_interrupted", 409)
-                                chunk = reader.read(CHUNK)
-                                if not chunk:
-                                    break
-                                staged.write(chunk)
-                        length = staged.tell()
-                        entry.update(sha256=metadata["sha256"], bytes=length, mimeType=metadata["mimeType"], status="sending")
-                        self._checkpoint(row)
-                        space = self.g.workspaces.execute(workspace["id"], dict(argv=["python3", "-c", "import pathlib,shutil,sys; assert shutil.disk_usage(pathlib.Path(sys.argv[1]).parent).free>=int(sys.argv[2])", part, str(length)]))
-                        require(space["outcome"] == "SUCCEEDED", "drive_no_space", 507)
-                        staged.seek(0)
-                        self.g.upload(target, part, staged, length)
-                publish = """import hashlib,os,pathlib,sys
-p=pathlib.Path(sys.argv[1]); part=p.with_name(p.name+'.part')
-assert not part.is_symlink() and not p.exists()
-h=hashlib.sha256()
-with part.open('rb') as f:
- while True:
-  b=f.read(1048576)
-  if not b: break
-  h.update(b)
-assert h.hexdigest()==sys.argv[2]
-os.link(part,p); part.unlink()
-"""
-                result = self.g.workspaces.execute(workspace["id"], dict(argv=["python3", "-c", publish, absolute, entry["sha256"]], timeoutSeconds=120))
-                require(result["outcome"] == "SUCCEEDED", "drive_publish_failed", 502)
-                entry["status"] = "verified"
-                self._checkpoint(row)
-            manifest = json.dumps(dict(id=row["id"], selectionId=row["selectionId"], files=row["files"]), ensure_ascii=True).encode()
-            target, absolute = self.g.workspaces.file_path(workspace["id"], destination + "/manifest.json")
-            require(absolute == workspace["remoteRoot"] + "/" + destination + "/manifest.json", "drive_destination_conflict", 409)
-            self.g.file(target, absolute, manifest)
+                self._plan(row, selection)
+            self._snapshot(row, workspace)
             row.update(status="succeeded", verification="verified", finishedAt=now())
-        except GatewayError as exc:
-            row.update(status="cancelled" if exc.code == "drive_import_cancelled" else "blocked" if exc.code == "gateway_interrupted" else "failed", error=exc.code, finishedAt=now())
-        except Exception:
-            row.update(status="failed", error="drive_import_failed", finishedAt=now())
-        self.g.store.put("drive_import", row["id"], row)
+        except Exception as exc:
+            error = exc.code if isinstance(exc, GatewayError) else "drive_import_failed"
+            statuses = {"drive_import_cancelled": "cancelled", "gateway_interrupted": "blocked"}
+            row.update(status=statuses.get(error, "failed"), error=error, finishedAt=now())
+        self.g.store.put(self.kind, row["id"], row)
         self.g.tasks.notify(row)
+
+
+# Guest scripts receive paths and checksums only. No Google credentials.
+PREPARE = """import json,pathlib,sys
+p,owner=pathlib.Path(sys.argv[1]),sys.argv[2]
+for d in (p.parent.parent,p.parent):
+    if d.resolve()!=d: sys.exit(1)
+    d.mkdir(exist_ok=True)
+if p.resolve()!=p: sys.exit(1)
+if p.exists():
+    if (p/'.owner').read_text()!=owner: sys.exit(1)
+else:
+    p.mkdir()
+    (p/'.owner').write_text(owner)
+for relative in json.load(sys.stdin):
+    d=p/relative
+    if d.resolve()!=d: sys.exit(1)
+    d.mkdir(parents=True,exist_ok=True)
+"""
+CHECK_SPACE = """import pathlib,shutil,sys
+sys.exit(shutil.disk_usage(pathlib.Path(sys.argv[1]).parent).free<int(sys.argv[2]))
+"""
+CHECK_FILE = """import hashlib,json,os,pathlib,sys
+p=pathlib.Path(sys.argv[1])
+part=p.with_name(p.name+'.part')
+def sha(path):
+    if not path.is_file() or path.is_symlink(): return None
+    h=hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(1048576), b''):
+            h.update(chunk)
+    return h.hexdigest()
+if len(sys.argv)==2:
+    print(json.dumps(dict(exists=p.exists(),sha256=sha(p),partExists=part.exists(),partSha256=sha(part))))
+else:
+    if p.exists() or sha(part)!=sys.argv[2]: sys.exit(1)
+    os.link(part,p)
+    part.unlink()
+"""

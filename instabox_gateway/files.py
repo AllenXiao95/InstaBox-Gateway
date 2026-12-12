@@ -1,5 +1,7 @@
 """Owner-only local/remote file browsing and local background downloads."""
+from contextlib import suppress
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -17,6 +19,72 @@ from .gateway import fields, require, text
 from .store import now
 
 
+def submission_key(key):
+    require(isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_-]{8,100}", key), "submission_id_required")
+    return key
+
+
+def previous_submission(rows, key, **identity):
+    previous = next((row for row in rows if row.get("submissionId") == key), None)
+    if previous:
+        require(all(previous[k] == v for k, v in identity.items()), "idempotency_conflict", 409)
+    return previous
+
+
+def relative_path(value, directory=False, error="workspace_path_denied"):
+    path = text(value)
+    require(path == "." and directory or all(p not in ("", ".", "..") for p in path.split("/")), error, 403)
+    return path
+
+
+def checked_path(gateway, binding_id, root, path, directory, error, *, allow_root_link=False):
+    path = relative_path(path, directory, error)
+    absolute = root if path == "." else root + "/" + path
+    # The owner browser permits /data itself to be a link. Workspaces require a real root.
+    script = """import pathlib,sys
+root,p=map(pathlib.Path,sys.argv[1:3])
+relative=p.relative_to(root)
+if sys.argv[4]=='True':
+    current=root
+    for part in relative.parts:
+        current=current/part
+        if current.is_symlink(): sys.exit(1)
+elif root.resolve()!=root:
+    sys.exit(1)
+if p.resolve()!=root.resolve()/relative: sys.exit(1)
+sys.exit(not (p.is_dir() if sys.argv[3]=='directory' else p.is_file()))
+"""
+    argv = ["python3", "-c", script, root, absolute, "directory" if directory else "file", str(allow_root_link)]
+    result = gateway.execute(dict(target={"bindingId": binding_id}, argv=argv))
+    require(result["outcome"] == "SUCCEEDED", error, 403)
+    return absolute
+
+
+def _directory_page(root, offset, local=False):
+    kinds = {stat.S_IFLNK: "symlink", stat.S_IFDIR: "directory", stat.S_IFREG: "file"}
+    entries = []
+    with os.scandir(root) as items:
+        for entry in items:
+            if len(entries) >= 100000:
+                raise OverflowError("directory_limit")
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                if local:
+                    continue  # Missing local entries may disappear while listing.
+                raise
+            kind = kinds.get(stat.S_IFMT(info.st_mode), "other")
+            entries.append(dict(name=entry.name, kind=kind, bytes=info.st_size, modifiedAt=info.st_mtime))
+    entries.sort(key=lambda e: (e["kind"] != "directory", e["name"]))
+    end = offset + 100
+    return dict(entries=entries[offset:end], nextOffset=end if end < len(entries) else None)
+
+
+# Send only the pure listing function to the guest. Paths are argv data, never source.
+LIST_FILES = ("import json,os,stat,sys\n" + inspect.getsource(_directory_page) +
+              "print(json.dumps(_directory_page(sys.argv[1],int(sys.argv[2]))))")
+
+
 class Files:
     def __init__(self, gateway):
         self.g = gateway
@@ -25,51 +93,26 @@ class Files:
         self.closed = False
         for row in self.g.store.rows("file_download"):
             if row["status"] in ("pending", "running"):
-                row.update(status="failed", error="download_interrupted", finishedAt=now())
-                self.g.store.put("file_download", row["id"], row)
+                self._interrupt(row)
+
+    def _interrupt(self, row):
+        row.update(status="failed", error="download_interrupted", finishedAt=now())
+        self.g.store.put("file_download", row["id"], row)
 
     def local(self, path=None, offset=0):
         require(type(offset) is int and 0 <= offset <= 100000, "invalid_offset")
         try:
             root = Path(text(path)).expanduser().resolve(strict=True) if path else Path.home().resolve()
             require(root.is_dir(), "local_directory_required", 400)
-            entries = []
-            with os.scandir(root) as items:
-                for entry in items:
-                    require(len(entries) < 100000, "directory_limit", 413)
-                    try:
-                        info = entry.stat(follow_symlinks=False)
-                    except FileNotFoundError:
-                        continue  # Entries may disappear while a directory is being listed.
-                    kind = ("symlink" if stat.S_ISLNK(info.st_mode) else "directory" if stat.S_ISDIR(info.st_mode)
-                            else "file" if stat.S_ISREG(info.st_mode) else "other")
-                    entries.append(dict(name=entry.name, kind=kind, bytes=info.st_size, modifiedAt=info.st_mtime))
-            entries.sort(key=lambda e: (e["kind"] != "directory", e["name"]))
-            return dict(path=str(root), parent=str(root.parent), entries=entries[offset:offset + 100],
-                        nextOffset=offset + 100 if offset + 100 < len(entries) else None)
+            return dict(path=str(root), parent=str(root.parent), **_directory_page(root, offset, local=True))
+        except OverflowError:
+            raise GatewayError("directory_limit", 413) from None
         except OSError:
             raise GatewayError("local_directory_unavailable", 403) from None
 
     def remote_path(self, binding_id, path=".", *, directory=False):
-        text(binding_id, 100)
-        path = text(path)
-        require(path == "." and directory or not path.startswith("/") and posixpath.normpath(path) == path
-                and all(p not in ("", ".", "..") for p in path.split("/")), "file_path_denied", 403)
-        absolute = "/data" if path == "." else "/data/" + path
-        script = """import pathlib,sys
-root=pathlib.Path('/data'); p=pathlib.Path(sys.argv[1])
-assert p==root or root in p.parents
-relative=p.relative_to(root); current=root
-for part in relative.parts:
- current=current/part
- assert not current.is_symlink()
-assert p.resolve()==root.resolve()/relative
-assert p.is_dir() if sys.argv[2]=='directory' else p.is_file()
-"""
-        result = self.g.execute(dict(target={"bindingId": binding_id}, argv=["python3", "-c", script, absolute,
-                                                                             "directory" if directory else "file"]))
-        require(result["outcome"] == "SUCCEEDED", "file_path_denied", 403)
-        return absolute
+        return checked_path(self.g, text(binding_id, 100), "/data", path, directory,
+                            "file_path_denied", allow_root_link=True)
 
     def remote(self, binding_id, path=".", offset=0):
         require(type(offset) is int and 0 <= offset <= 100000, "invalid_offset")
@@ -80,17 +123,17 @@ assert p.is_dir() if sys.argv[2]=='directory' else p.is_file()
         return self.g.store.rows("file_download")
 
     def start(self, body, submission_id):
-        fields(body, ("bindingId", "path", "directory"))
-        require(isinstance(submission_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{8,100}", submission_id),
-                "submission_id_required")
-        for key in ("bindingId", "path", "directory"):
+        keys = ("bindingId", "path", "directory")
+        fields(body, keys)
+        submission_key(submission_id)
+        for key in keys:
             text(body.get(key))
         digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
         with self.lock:
             require(not self.closed, "service_stopping", 503)
-            previous = next((r for r in self.downloads() if r["submissionId"] == submission_id), None)
+            downloads = self.downloads()
+            previous = previous_submission(downloads, submission_id, submissionHash=digest)
             if previous:
-                require(previous["submissionHash"] == digest, "idempotency_conflict", 409)
                 return self.public(previous)
             absolute = self.remote_path(body["bindingId"], body["path"])
             try:
@@ -104,7 +147,7 @@ assert p.is_dir() if sys.argv[2]=='directory' else p.is_file()
                 destination = directory / name
                 require(not os.path.lexists(destination), "local_file_exists", 409)
                 require(not any(r["destination"] == str(destination) and r["status"] in ("pending", "running")
-                                for r in self.downloads()), "download_in_progress", 409)
+                                for r in downloads), "download_in_progress", 409)
                 fd, temporary = tempfile.mkstemp(prefix=".igw-download-", suffix=".part", dir=directory)
                 os.close(fd)
             except OSError:
@@ -153,9 +196,10 @@ assert p.is_dir() if sys.argv[2]=='directory' else p.is_file()
                         digest.update(chunk)
                         row["bytes"] += len(chunk)
                         audit["bytesTransferred"] += len(chunk)
-                        if time.monotonic() - saved >= 1:
+                        current = time.monotonic()
+                        if current - saved >= 1:
                             self._save(row)
-                            saved = time.monotonic()
+                            saved = current
                     output.flush()
                     os.fsync(output.fileno())
                 require(not event.is_set(), "download_cancelled", 409)
@@ -172,10 +216,8 @@ assert p.is_dir() if sys.argv[2]=='directory' else p.is_file()
         except Exception:
             row.update(status="failed", error="download_failed", finishedAt=now())
         finally:
-            try:
+            with suppress(OSError):
                 os.unlink(row["temporary"])
-            except OSError:
-                pass
             self._save(row)
             with self.lock:
                 self.workers.pop(row["id"], None)
@@ -202,6 +244,4 @@ assert p.is_dir() if sys.argv[2]=='directory' else p.is_file()
             self.closed = True
             for ident, (_, event) in self.workers.items():
                 event.set()
-                row = self.g.store.get("file_download", ident)
-                row.update(status="failed", error="download_interrupted", finishedAt=now())
-                self.g.store.put("file_download", ident, row)
+                self._interrupt(self.g.store.get("file_download", ident))

@@ -37,10 +37,35 @@ def fields(value, allowed):
     require(isinstance(value, dict) and not (set(value) - set(allowed)))
 
 
+# Only copy explicitly public scalars. Never cache credentials, environment,
+# arbitrary metadata, control URLs or error text from machine descriptions.
+SPEC = "vcpus memMiB persistentDiskGiB rootDiskGiB gpus gpuType"
+MACHINE_PARTS = {
+    "spec": SPEC, "template": "id version", "storage": "sizeGiB persistent synced",
+    "runtime": "ready processesPreserved hostUnreachable hostLastSeenAt",
+    "queue": "id kind state position enqueuedAt expiresAt gpuType gpus pool autoLease offerExpiresAt cancelling",
+    "lease": "startedAt chargeUntil hourUSD", "image": "id", "snapshot": "id",
+}
+
+
+def public_fields(data, keys):
+    if not isinstance(data, dict):
+        return {}
+    return {k: data[k] for k in keys.split() if type(data.get(k)) in (int, float, str, bool)}
+
+
+def gpu_spec(value):
+    match = re.fullmatch(r"([a-z0-9][a-z0-9_-]{0,31})(?::([1-9][0-9]?))?", text(value))
+    require(match, "invalid_gpu")
+    count = int(match[2] or 1)
+    require(count & (count - 1) == 0, "invalid_gpu")
+    return match[1], count
+
+
 EXEC_FIELDS = ("argv", "cmd", "cwd", "envs", "stdin", "timeoutSeconds")
 
 
-def exec_payload(body):
+def exec_payload(body, max_timeout=120):
     """Validate command fields once, before dispatch or resource allocation."""
     require(("argv" in body) != ("cmd" in body))
     if "argv" in body:
@@ -61,7 +86,7 @@ def exec_payload(body):
             require(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k))
             text(v, 65536, empty=True)
     timeout = body.get("timeoutSeconds", 60)
-    require(type(timeout) is int and 1 <= timeout <= 120)
+    require(type(timeout) is int and 1 <= timeout <= max_timeout)
     return {**{k: body[k] for k in EXEC_FIELDS if k in body}, "timeoutSeconds": timeout}
 
 
@@ -89,6 +114,8 @@ class Gateway:
         self.drive = Drive(self)
         from .files import Files
         self.files = Files(self)
+        from .compute import Compute
+        self.compute = Compute(self)
 
     def accounts(self):
         return [{k: v for k, v in a.items() if k != "encryptedKey"}
@@ -129,7 +156,7 @@ class Gateway:
                 self._machine_shape(m)
                 require(m["id"] not in ids, "duplicate_machine_id", 502)
                 ids.add(m["id"])
-                machines.append(self._view(m))
+                machines.append(self._view(m, specs=True))
             cursor = data["nextCursor"]
             if cursor is None:
                 return machines
@@ -145,9 +172,38 @@ class Gateway:
                 and isinstance(m.get("state"), str), "invalid_machine", 502)
 
     @staticmethod
-    def _view(m):
-        # Do not expose arbitrary metadata, Secrets, signed URLs or upstream errors.
-        return {k: m[k] for k in ("id", "name", "state", "orgId", "operationId") if k in m}
+    def _view(m, specs=False):
+        view = {k: m[k] for k in ("id", "name", "state", "orgId", "operationId") if k in m}
+        if specs:
+            view.update(public_fields(m, "autoSuspendAfterSeconds maxRunMinutes cooldownUntil runStartedAt "
+                                         "suspendable createdAt updatedAt archiveAt deleteAt oomKills free"))
+            if "autoSuspendAfterSeconds" in m and m["autoSuspendAfterSeconds"] is None:
+                view["autoSuspendAfterSeconds"] = None
+            policy = m.get("networkPolicy")
+            if isinstance(policy, dict) and policy.get("outbound") in ("restricted", "open"):
+                view["networkPolicy"] = {"outbound": policy["outbound"]}
+                for field in ("allowDomains", "allowCidrs"):
+                    if isinstance(policy.get(field), list):
+                        view["networkPolicy"][field] = [v for v in policy[field] if isinstance(v, str)]
+            for key, names in MACHINE_PARTS.items():
+                if part := public_fields(m.get(key), names):
+                    view[key] = part
+        return view
+
+    def specs(self, account_id, *, ctx=None):
+        ctx = ctx or self.context(text(account_id, 100))
+        _, me = self._call(ctx, "GET", "/v1/me")
+        require(str(me.get("userId")) == ctx.user and (me.get("orgId") or "") == ctx.org,
+                "identity_mismatch", 409)
+        with self.lock:
+            self._current(ctx)
+        specs, idle = me.get("allowedSpecs") or [], me.get("idleChoicesSeconds") or []
+        require(isinstance(specs, list) and isinstance(idle, list), "invalid_identity", 502)
+        flags = public_fields(me, "manualLifecycle fixedAutoSuspendSeconds alwaysOnAllowed diskResize "
+                                  "resizeRestart liveResize macQueue machineMetrics networkPolicy")
+        return dict(flags, accountId=ctx.account, org=public_fields(me.get("org"), "tier kind alwaysOnAllowed"),
+                    idleChoicesSeconds=[n for n in idle if type(n) is int and n >= 0],
+                    allowedSpecs=[public_fields(s, SPEC) for s in specs if isinstance(s, dict)])
 
     def save_account(self, body, account_id=None):
         fields(body, ("alias", "apiKey", "priority"))
@@ -204,7 +260,7 @@ class Gateway:
             self.store.delete("cache", ident)
         return {"removed": True}
 
-    def inventory(self, account_id=None):
+    def inventory(self, account_id=None, *, specs=False):
         accounts = self.accounts()
         if account_id:
             self._account(account_id)
@@ -226,7 +282,7 @@ class Gateway:
                 if cached:
                     result.update(machines=cached["machines"], checkedAt=cached["checkedAt"], cached=True)
                 result["error"] = exc.public()
-            result["machines"] = [dict(m, protected=bool(self.store.get("protection", m["id"])))
+            result["machines"] = [dict(self._view(m, specs), protected=bool(self.store.get("protection", m["id"])))
                                   for m in result["machines"]]
             return result
 
@@ -234,14 +290,14 @@ class Gateway:
             rows = list(pool.map(load, accounts))
         return {"accounts": rows, "complete": all(r["complete"] for r in rows)}
 
-    def detail(self, account_id, machine_id, *, ctx=None):
+    def detail(self, account_id, machine_id, *, ctx=None, specs=False):
         identifier(machine_id, "m_")
         ctx = ctx or self.context(account_id)
         _, m = self._call(ctx, "GET", "/v1/machines/" + machine_id)
         self._machine_shape(m)
         require(m["id"] == machine_id and (not ctx.org or m.get("orgId") == ctx.org),
                 "machine_context_mismatch", 403)
-        return dict(self._view(m), accountId=ctx.account,
+        return dict(self._view(m, specs), accountId=ctx.account,
                     protected=bool(self.store.get("protection", machine_id)))
 
     def settings(self, body=None):
@@ -298,8 +354,6 @@ class Gateway:
             require("accountIds" not in body)
             ctx, mid = self._resolve(body["target"])
             machine = self.detail(ctx.account, mid, ctx=ctx)
-            require(machine["state"] == "running" or wake and machine["state"] == "suspended",
-                    "machine_not_running", 409)
             reason = "explicit"
         else:
             allowed = body.get("accountIds")
@@ -314,10 +368,10 @@ class Gateway:
                     continue
                 for m in row["machines"]:
                     if not m["protected"] and (m["state"] == "running" or wake and m["state"] == "suspended"):
-                        candidates.append((a["priority"], a["id"], m["id"], m))
+                        candidates.append((a["priority"], a["id"], m["id"]))
             require(bool(candidates), "no_eligible_machine", 409)
             # Once a candidate is fixed, preflight/resume errors never cause reselection.
-            _, aid, mid, _ = sorted(candidates, key=lambda c: c[:3])[0]
+            _, aid, mid = min(candidates)
             ctx = self.context(aid)
             machine = self.detail(aid, mid, ctx=ctx)
             reason = "priority_then_account_id_then_machine_id"
@@ -333,7 +387,6 @@ class Gateway:
             self.store.put("binding", ident, binding)
         result = {"binding": binding, "machine": machine}
         if machine["state"] != "running":
-            require(wake, "machine_not_running", 409)
             result["resume"] = self.resume({"bindingId": ident}, "select-" + ident, True)
         cached = self.store.get("connection", ctx.account + ":" + mid)
         result["ssh"] = (cached if cached and cached["version"] == ctx.version
@@ -393,9 +446,9 @@ class Gateway:
         require(m["state"] == "running", "machine_not_running", 409)
         return ctx, mid
 
-    def execute(self, body):
+    def execute(self, body, *, max_timeout=120):
         fields(body, ("target", *EXEC_FIELDS))
-        return self._execute(body.get("target"), exec_payload(body))
+        return self._execute(body.get("target"), exec_payload(body, max_timeout))
 
     def _execute(self, target, payload):
         """Dispatch validated command data, retaining live target/state checks."""
@@ -431,46 +484,42 @@ class Gateway:
     def file(self, target, path, data=None):
         path = self.file_path(path)
         require(data is None or isinstance(data, bytes))
+        return self._transfer(target, path, data)
+
+    def upload(self, target, path, source, length):
+        path = self.file_path(path)
+        body = source if isinstance(source, FileBody) else FileBody(source, length)
+        return self._transfer(target, path, body, length)
+
+    def _transfer(self, target, path, data, length=None):
         ctx, mid = self._running(target)
         upload = data is not None
+        stream = isinstance(data, FileBody)
         row = self._accept(ctx, mid, "upload" if upload else "download")
         try:
-            status, result = self._call(ctx, "PUT" if upload else "GET", "/v1/machines/" + mid +
-                                       ("/files" if upload else "/files/content"),
-                                       query={"path": path, **({"parents": "true"} if upload else {})},
-                                       body=data, binary=not upload, timeout=60)
+            url = "/v1/machines/" + mid + "/files"
             if upload:
-                require(type(result.get("created")) is bool and type(result.get("size")) is int
-                        and result["created"] == (status == 201) and result["size"] == len(data)
-                        and result.get("sha256") == hashlib.sha256(data).hexdigest(), "invalid_upload_result", 502)
+                status, result = self._call(ctx, "PUT", url, query={"path": path, "parents": "true"},
+                                            body=data, timeout=60)
+                size = length if stream else len(data)
+                digest = data.sha256 if stream else hashlib.sha256(data)
+                require((not stream or data.transferred == size) and type(result.get("created")) is bool
+                        and result["created"] == (status == 201) and type(result.get("size")) is int
+                        and result["size"] == size and result.get("sha256") == digest.hexdigest(),
+                        "invalid_upload_result", 502)
                 result = {k: result[k] for k in ("created", "size", "sha256")}
-            self._finish(row, "SUCCEEDED")
+            else:
+                status, result = self._call(ctx, "GET", url + "/content", query={"path": path},
+                                            binary=True, timeout=60)
+            self._finish(row, "SUCCEEDED", **({"bytesTransferred": data.transferred} if stream else {}))
             return status, result, row["id"]
         except GatewayError as exc:
             exc.request_id = row["id"]
             if upload and exc.code == "invalid_upload_result":
                 exc.outcome = "UNKNOWN"
+            if stream:
+                row["bytesTransferred"] = data.transferred
             self._finish(row, exc.outcome, error=exc.code)
-            raise
-
-    def upload(self, target, path, source, length):
-        path = self.file_path(path)
-        ctx, mid = self._running(target)
-        row = self._accept(ctx, mid, "upload")
-        body = source if isinstance(source, FileBody) else FileBody(source, length)
-        try:
-            status, result = self._call(ctx, "PUT", "/v1/machines/" + mid + "/files",
-                                        query={"path": path, "parents": "true"}, body=body, timeout=60)
-            require(body.transferred == length and type(result.get("created")) is bool
-                    and result["created"] == (status == 201) and type(result.get("size")) is int and result["size"] == length
-                    and result.get("sha256") == body.sha256.hexdigest(), "invalid_upload_result", 502)
-            self._finish(row, "SUCCEEDED", bytesTransferred=body.transferred)
-            return status, {k: result[k] for k in ("created", "size", "sha256")}, row["id"]
-        except GatewayError as exc:
-            if exc.code == "invalid_upload_result":
-                exc.outcome = "UNKNOWN"
-            exc.request_id = row["id"]
-            self._finish(row, exc.outcome, bytesTransferred=body.transferred, error=exc.code)
             raise
 
     def download(self, target, path):
@@ -507,20 +556,20 @@ class Gateway:
         require(allow_wake is True and self.settings()["allowResume"], "resume_not_allowed", 403)
         require(isinstance(idempotency, str) and re.fullmatch(r"[A-Za-z0-9_-]{8,128}", idempotency))
         ctx, mid = self._resolve(target)
-        with self.lock:
+        def existing():
             previous = self.store.get("resume", idempotency)
             if previous:
                 require((previous["accountId"], previous["machineId"], previous["version"]) ==
                         (ctx.account, mid, ctx.version), "idempotency_conflict", 409)
-                return previous  # Even UNKNOWN is never blindly re-sent.
+            return previous
+
+        if previous := existing():
+            return previous  # Even UNKNOWN is never blindly re-sent.
         machine = self.detail(ctx.account, mid, ctx=ctx)
         require(machine["state"] == "suspended", "machine_not_suspended", 409)
         with self.lock:
             self._current(ctx, mid)
-            previous = self.store.get("resume", idempotency)
-            if previous:
-                require((previous["accountId"], previous["machineId"], previous["version"]) ==
-                        (ctx.account, mid, ctx.version), "idempotency_conflict", 409)
+            if previous := existing():
                 return previous
             row = dict(id=idempotency, accountId=ctx.account, machineId=mid, version=ctx.version,
                        state="SENDING", operationId=None, createdAt=now(),

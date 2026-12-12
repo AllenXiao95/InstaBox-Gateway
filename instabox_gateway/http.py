@@ -14,6 +14,19 @@ from .errors import GatewayError
 from .gateway import fields, require
 from .transfer import FileBody
 from .auth import BrowserAuth
+from .billing import usage
+from .compute import ACTIONS, READS
+
+
+STATIC = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/logo.svg": ("logo.svg", "image/svg+xml"),
+    "/favicon.png": ("favicon.png", "image/png"),
+    "/favicon.ico": ("favicon.ico", "image/x-icon"),
+    "/style.css": ("style.css", "text/css; charset=utf-8"),
+    **{"/" + name + ".js": (name + ".js", "text/javascript; charset=utf-8")
+       for name in ("i18n", "app", "tasks", "drive", "files", "compute", "billing")},
+}
 
 
 class Server(ThreadingHTTPServer):
@@ -126,6 +139,13 @@ class Handler(BaseHTTPRequestHandler):
             session = None
         return ident, session
 
+    @staticmethod
+    def _offset(q, *extra):
+        fields(q, ("path", "offset", *extra))
+        value = q.get("offset", "0")
+        require(value.isdecimal())
+        return int(value)
+
     def _dispatch(self):
         self.connection.settimeout(15)
         port = self.server.server_address[1]
@@ -133,7 +153,7 @@ class Handler(BaseHTTPRequestHandler):
         self._origins = {"http://" + h for h in hosts}
         require(self.headers.get("Host") in hosts, "host_denied", 403)
         origin = self.headers.get("Origin")
-        require(origin is None or origin in {"http://" + h for h in hosts}, "origin_denied", 403)
+        require(origin is None or origin in self._origins, "origin_denied", 403)
         require(self.headers.get("Sec-Fetch-Site") not in ("cross-site",), "origin_denied", 403)
         parsed = urlsplit(self.path)
         require(not parsed.scheme and not parsed.netloc and not parsed.fragment, "invalid_path")
@@ -142,18 +162,8 @@ class Handler(BaseHTTPRequestHandler):
         require(all(len(v) == 1 for v in query.values()))
         q = {k: v[0] for k, v in query.items()}
         method = self.command
-        static = {"/": ("index.html", "text/html; charset=utf-8"),
-                  "/logo.svg": ("logo.svg", "image/svg+xml"),
-                  "/favicon.png": ("favicon.png", "image/png"),
-                  "/favicon.ico": ("favicon.ico", "image/x-icon"),
-                  "/i18n.js": ("i18n.js", "text/javascript; charset=utf-8"),
-                  "/app.js": ("app.js", "text/javascript; charset=utf-8"),
-                  "/tasks.js": ("tasks.js", "text/javascript; charset=utf-8"),
-                  "/drive.js": ("drive.js", "text/javascript; charset=utf-8"),
-                  "/files.js": ("files.js", "text/javascript; charset=utf-8"),
-                  "/style.css": ("style.css", "text/css; charset=utf-8")}
-        if method == "GET" and path in static:
-            name, mime = static[path]
+        if method == "GET" and path in STATIC:
+            name, mime = STATIC[path]
             return self._send(200, files("instabox_gateway").joinpath("web", name).read_bytes(), mime)
         auth = self.server.auth
         if path in ("/api/auth/ticket", "/api/auth/pair", "/api/auth/status", "/api/auth/stop") and method == "POST":
@@ -202,20 +212,40 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=self.server.shutdown, daemon=True).start()
             return
         g = self.server.gateway
+        key = self.headers.get("Idempotency-Key")
+        if method == "GET" and path in ("/api/admin/usage", "/api/admin/usage/machines"):
+            return self._send(200, usage(g, q, machines=path.endswith("/machines")))
+        match = re.fullmatch(r"/api/admin/compute/([a-z]+)", path)
+        if match and method == "GET" and match[1] in READS:
+            return self._send(200, g.compute.read(match[1], q))
+        if match and method == "POST" and match[1] in ACTIONS:
+            fields(q, ())
+            result = g.compute.write(match[1], self._body(), key)
+            return self._send(202 if str(result.get("id", "")).startswith("op_") else 200, result)
+        if path == "/api/v1/specs" and method == "GET":
+            require(set(q) == {"accountId"})
+            return self._send(200, g.specs(q["accountId"]))
+        if path in ("/api/v1/machines", "/api/v1/machine") and method == "GET":
+            specs = q.pop("specs", "0")
+            require(specs in ("0", "1"))
+            if path.endswith("machines"):
+                fields(q, ("accountId",))
+                return self._send(200, g.inventory(q.get("accountId"), specs=specs == "1"))
+            require(set(q) == {"accountId", "machineId"})
+            return self._send(200, g.detail(q["accountId"], q["machineId"], specs=specs == "1"))
+        if path == "/api/v1/commands" and method == "POST":
+            return self._send(200, g.execute(self._body(), max_timeout=600))
         if path == "/api/admin/files/local" and method == "GET":
-            fields(q, ("path", "offset"))
-            require(q.get("offset", "0").isdecimal())
-            return self._send(200, g.files.local(q.get("path"), int(q.get("offset", "0"))))
-        if path == "/api/admin/files/remote" and method == "GET":
-            fields(q, ("bindingId", "path", "offset"))
-            require(q.get("offset", "0").isdecimal())
-            return self._send(200, g.files.remote(q.get("bindingId"), q.get("path", "."), int(q.get("offset", "0"))))
+            return self._send(200, g.files.local(q.get("path"), self._offset(q)))
+        if path in ("/api/admin/files/remote", "/api/v1/persistent-files") and method == "GET":
+            handler = g.files.remote if path.endswith("remote") else g.workspaces.list_persistent
+            return self._send(200, handler(q.get("bindingId"), q.get("path", "."), self._offset(q, "bindingId")))
         if path == "/api/admin/files/downloads":
             if method == "GET":
                 fields(q, ())
                 return self._send(200, {"downloads": [g.files.public(row) for row in g.files.downloads()]})
             if method == "POST":
-                return self._send(202, g.files.start(self._body(), self.headers.get("Idempotency-Key")))
+                return self._send(202, g.files.start(self._body(), key))
         match = re.fullmatch(r"/api/admin/files/downloads/(d_[a-z0-9]+)/cancel", path)
         if match and method == "POST":
             fields(self._body(), ())
@@ -277,12 +307,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if action == "upload" and method == "POST":
                 fields(q, ("name",))
-                return self._send(200, g.drive.upload(ident, q.get("name"), self._body(binary=True), self.headers.get("Idempotency-Key")))
+                return self._send(200, g.drive.upload(ident, q.get("name"), self._body(binary=True), key))
         if path == "/api/v1/drive/imports":
             if method == "GET":
                 return self._send(200, {"imports": g.store.rows("drive_import"), "uploads": [g.drive.public_upload(u) for u in g.store.rows("drive_upload")]})
             if method == "POST":
-                return self._send(202, g.drive.submit(self._body(), self.headers.get("Idempotency-Key")))
+                return self._send(202, g.drive.submit(self._body(), key))
         match = re.fullmatch(r"/api/v1/drive/uploads/(du_[a-z0-9]+)/verify", path)
         if match and method == "POST":
             fields(self._body(), ())
@@ -293,13 +323,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, g.drive.control(match[1], match[2]))
         match = re.fullmatch(r"/api/v1/workspaces/(w_[a-z0-9]+)/files", path)
         if match and method == "GET":
-            fields(q, ("path", "offset"))
-            require(q.get("offset", "0").isdecimal())
-            return self._send(200, g.workspaces.list_files(match[1], q.get("path", "."), int(q.get("offset", "0"))))
-        if path == "/api/v1/persistent-files" and method == "GET":
-            fields(q, ("bindingId", "path", "offset"))
-            require(q.get("offset", "0").isdecimal())
-            return self._send(200, g.workspaces.list_persistent(q.get("bindingId"), q.get("path", "."), int(q.get("offset", "0"))))
+            return self._send(200, g.workspaces.list_files(match[1], q.get("path", "."), self._offset(q)))
         if path == "/api/v1/workspaces":
             if method == "GET":
                 return self._send(200, {"workspaces": g.store.rows("workspace")})
@@ -312,9 +336,9 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET":
                 return self._send(200, {"tasks": [g.tasks.public(t) for t in g.store.rows("task")]})
             if method == "POST":
-                return self._send(202, g.tasks.submit(self._body(), self.headers.get("Idempotency-Key")))
+                return self._send(202, g.tasks.submit(self._body(), key))
         if path == "/api/v1/tasks/watch" and method == "POST":
-            return self._send(201, g.tasks.watch(self._body(), self.headers.get("Idempotency-Key")))
+            return self._send(201, g.tasks.watch(self._body(), key))
         match = re.fullmatch(r"/api/v1/tasks/(t_[a-z0-9]+)(?:/(logs|cancel|resume|verify))?", path)
         if match:
             ident, action = match.groups()
@@ -326,7 +350,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, g.tasks.call(g.tasks.get(ident), "logs", channel=q.get("channel", "stdout"), offset=int(q.get("offset", 0))))
             if action in ("cancel", "resume", "verify") and method == "POST":
                 fields(self._body(), ())
-                return self._send(200, g.tasks.control(ident, action, self.headers.get("Idempotency-Key")))
+                return self._send(200, g.tasks.control(ident, action, key))
         if path == "/api/v1/task-events" and method == "GET":
             return self._send(200, {"events": g.store.rows("task_event")})
         match = re.fullmatch(r"/api/v1/task-events/(t_[a-z0-9]+)/read", path)
@@ -343,12 +367,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(201, g.save_account(self._body()))
         match = re.fullmatch(r"/api/admin/accounts/(a_[A-Za-z0-9_-]+)(/key)?", path)
         if match:
-            ident, key = match.groups()
-            if key and method == "PUT":
+            ident, rotate = match.groups()
+            if rotate and method == "PUT":
                 return self._send(200, g.save_account(self._body(), ident))
-            if not key and method == "PATCH":
+            if not rotate and method == "PATCH":
                 return self._send(200, g.patch_account(ident, self._body()))
-            if not key and method == "DELETE":
+            if not rotate and method == "DELETE":
                 return self._send(200, g.remove_account(ident))
         if path == "/api/admin/settings" and method in ("GET", "PATCH"):
             return self._send(200, g.settings(self._body() if method == "PATCH" else None))
@@ -362,29 +386,25 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/admin/requests" and method == "GET":
             return self._send(200, {"requests": g.requests()})
         if path == "/api/v1/scheduler/resources" and method == "GET":
-            fields(q, ("accountId",))
-            return self._send(200, g.scheduler.resources([q["accountId"]] if "accountId" in q else None))
-        if path == "/api/v1/scheduler/allocate" and method == "POST":
-            return self._send(201, g.scheduler.allocate(self._body()))
-        if path == "/api/v1/scheduler/renew" and method == "POST":
-            return self._send(200, g.scheduler.renew(self._body()))
-        if path == "/api/v1/scheduler/release" and method == "POST":
-            return self._send(200, g.scheduler.release(self._body()))
-        if path == "/api/v1/scheduler/exec" and method == "POST":
-            return self._send(200, g.scheduler.execute(self._body()))
-        if path == "/api/v1/machines" and method == "GET":
-            fields(q, ("accountId",))
-            return self._send(200, g.inventory(q.get("accountId")))
-        if path == "/api/v1/machine" and method == "GET":
-            fields(q, ("accountId", "machineId"))
-            require(set(q) == {"accountId", "machineId"})
-            return self._send(200, g.detail(q["accountId"], q["machineId"]))
-        if path == "/api/v1/bindings" and method == "POST":
-            return self._send(201, g.select(self._body()))
+            fields(q, ("accountId", "gpu"))
+            ids = [q["accountId"]] if "accountId" in q else None
+            return self._send(200, g.scheduler.resources(ids, q.get("gpu")))
+        if method == "POST":
+            # Resolve only the matched handler, never a method supplied by the client.
+            routes = {
+                "/api/v1/bindings": (201, g.select),
+                "/api/v1/scheduler/allocate": (201, g.scheduler.allocate),
+                "/api/v1/scheduler/renew": (200, g.scheduler.renew),
+                "/api/v1/scheduler/release": (200, g.scheduler.release),
+                "/api/v1/scheduler/exec": (200, g.scheduler.execute),
+            }
+            if path in routes:
+                status, handler = routes[path]
+                return self._send(status, handler(self._body()))
         if path == "/api/v1/exec" and method == "POST":
             body = self._body()
             if body.get("mode") == "background_task":
-                return self._send(202, g.tasks.submit(body, self.headers.get("Idempotency-Key")))
+                return self._send(202, g.tasks.submit(body, key))
             if body.get("mode") == "sync":
                 body.pop("mode")
             return self._send(200, g.execute(body))
@@ -422,13 +442,13 @@ class Handler(BaseHTTPRequestHandler):
                         row["bytesTransferred"] += len(chunk)
                         remaining -= len(chunk)
                 return
-            data = self._body(binary=True) if method == "PUT" else None
+            data = self._body(binary=True)
             status, result, request_id = g.upload(target, remote_path, data, data.length)
-            return self._send(status, result, "application/json" if method == "PUT" else "application/octet-stream", request_id)
+            return self._send(status, result, request_id=request_id)
         if path == "/api/v1/resumes" and method == "POST":
             body = self._body()
             fields(body, ("target", "allowWake"))
-            return self._send(202, g.resume(body.get("target"), self.headers.get("Idempotency-Key"), body.get("allowWake")))
+            return self._send(202, g.resume(body.get("target"), key, body.get("allowWake")))
         match = re.fullmatch(r"/api/v1/resumes/([A-Za-z0-9_-]{8,128})", path)
         if match and method == "GET":
             return self._send(200, g.operation(match[1]))

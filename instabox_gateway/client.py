@@ -6,7 +6,6 @@ import http.client
 import json
 import os
 import re
-from pathlib import Path
 import sys
 import tempfile
 import time
@@ -14,15 +13,38 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from pathlib import Path
 
 from .auth import local_request, private_json, read_private
 from .errors import GatewayError
 from .transfer import FileBody
+from .upstream import MAX_JSON, NoRedirect
+
+
+def resolve_name(accounts, name):
+    """Only resolve a unique name in a fresh, complete inventory for the selected scope."""
+    account, _, machine = name.rpartition("/")
+    if account:
+        accounts = [row for row in accounts if account in (row["alias"], row["accountId"])]
+        if len(accounts) != 1:
+            raise GatewayError("account_not_found_or_ambiguous")
+    if any(row["complete"] is not True or row["cached"] for row in accounts):
+        raise GatewayError("inventory_incomplete")
+    matches = [(row["accountId"], m) for row in accounts for m in row["machines"]
+               if machine in (m["id"], m.get("name"))]
+    if len(matches) != 1:
+        raise GatewayError("machine_not_found_or_ambiguous")
+    account_id, match = matches[0]
+    if match["protected"] is not False:
+        raise GatewayError("machine_protected")
+    if match["state"] != "running":
+        raise GatewayError("machine_not_running")
+    return {"accountId": account_id, "machineId": match["id"]}
 
 
 def main(argv=None):
     from .cli import default_directory
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Try igw-client login, then igw-client machines --specs.")
     parser.add_argument("--data-dir", type=Path, default=default_directory())
     parser.add_argument("--url", default=os.environ.get("IGW_URL"))
     parser.add_argument("--account")
@@ -30,7 +52,8 @@ def main(argv=None):
     parser.add_argument("--binding")
     parser.add_argument("--workspace", help="Fixed workspace ID; defaults to the paired profile")
     sub = parser.add_subparsers(dest="action", required=True)
-    sub.add_parser("machines")
+    sub.add_parser("machines").add_argument("--specs", action="store_true", help="Include machine hardware")
+    sub.add_parser("specs", help="Show available configurations for --account ACCOUNT_ID")
     sub.add_parser("connection-info")
     sub.add_parser("login", help="Pair once with the running, unlocked local service")
     sub.add_parser("logout", help="Remove this CLI's saved execution credential")
@@ -42,26 +65,32 @@ def main(argv=None):
     ws.add_argument("--local-root", type=Path, default=Path.cwd())
     select = sub.add_parser("select")
     select.add_argument("--allow-wake", action="store_true")
-    sub.add_parser("resources", help="Probe machine idleness across accounts")
+    resource = sub.add_parser("resources", help="Probe machine idleness across accounts")
     schedule = sub.add_parser("schedule", help="Reserve one idle machine across accounts")
     schedule.add_argument("--lease-seconds", type=int, default=900)
-    scheduled_exec = sub.add_parser("schedule-exec", help="Execute a short command on one idle machine")
-    scheduled_exec.add_argument("--timeout", type=int, default=60)
-    scheduled_exec.add_argument("--cwd")
-    scheduled_exec.add_argument("argv", nargs=argparse.REMAINDER)
-    release_lease = sub.add_parser("lease-release", help="Release an existing scheduler lease")
-    release_lease.add_argument("lease_id")
-    renew_lease = sub.add_parser("lease-renew", help="Extend an existing scheduler lease")
-    renew_lease.add_argument("lease_id")
-    renew_lease.add_argument("--lease-seconds", type=int, default=900)
-    execute = sub.add_parser("exec")
-    execute.add_argument("--cwd")
-    execute.add_argument("--timeout", type=int, default=60)
-    execute.add_argument("argv", nargs=argparse.REMAINDER)
-    execute.add_argument("--mode", choices=("sync", "background_task"), default="sync")
-    execute.add_argument("--submission-id")
-    for action in ("test", "git"):
-        command = sub.add_parser(action)
+    for action, label in (("lease-release", "Release"), ("lease-renew", "Extend")):
+        lease = sub.add_parser(action, help=f"{label} an existing scheduler lease")
+        lease.add_argument("lease_id")
+        if action == "lease-renew":
+            lease.add_argument("--lease-seconds", type=int, default=900)
+    for action, help_text in (("exec", "Execute on a fixed target"), ("schedule-exec", "Run on one idle machine"),
+                              ("run", "Run on an unambiguous running machine by name or ID"), ("test", "Run tests"),
+                              ("git", "Query Git in a workspace")):
+        command = sub.add_parser(action, help=help_text)
+        if action not in ("test", "git"):
+            command.add_argument("--cwd")
+            command.add_argument("--timeout", type=int, default=60)
+        if action == "schedule-exec":
+            for gpu_command in (command, resource, schedule):
+                gpu_command.add_argument("--gpu", help="Require an idle GPU model and minimum count, e.g. l4:2")
+        if action == "run":
+            command.add_argument("--json", action="store_true", help="Print the entire Gateway response")
+            command.description = "Use an exact match on a running, unprotected machine. Timeout is 1 to 600 seconds."
+            command.epilog = "Example: igw-client run --timeout 180 lab/build -- python3 train.py"
+            command.add_argument("name", metavar="[ACCOUNT/]MACHINE", help="Optional account alias or ID, then machine name or ID")
+        if action == "exec":
+            command.add_argument("--mode", choices=("sync", "background_task"), default="sync")
+            command.add_argument("--submission-id")
         command.add_argument("argv", nargs=argparse.REMAINDER)
     task = sub.add_parser("task")
     task.add_argument("operation", choices=("start", "watch", "list", "status", "logs", "cancel", "resume", "verify", "events"))
@@ -88,8 +117,7 @@ def main(argv=None):
     resume = sub.add_parser("resume")
     resume.add_argument("--idempotency-key", required=True)
     resume.add_argument("--allow-wake", action="store_true", required=True)
-    operation = sub.add_parser("operation")
-    operation.add_argument("id")
+    sub.add_parser("operation").add_argument("id")
     args = parser.parse_args(argv)
     args.data_dir = args.data_dir.expanduser().resolve()
     profile_path = args.data_dir / "client.json"
@@ -114,10 +142,19 @@ def main(argv=None):
     use_default = args.action in ("exec", "test", "git", "upload", "download", "resume", "connection-info") or args.action == "task" and args.operation in ("start", "watch")
     if use_default and not (args.binding or args.account or args.machine or args.workspace):
         args.workspace = profile.get("workspaceId")
+    if args.action == "run":
+        if any(x is not None for x in (args.binding, args.machine, args.account, args.workspace)):
+            parser.error("run takes its target as [ACCOUNT/]MACHINE")
+        if not args.name or args.name.startswith("/") or args.name.endswith("/") or not args.argv or not args.argv[0]:
+            parser.error("Usage: igw-client run [ACCOUNT/]MACHINE -- COMMAND [ARGS...]")
+        if not 1 <= args.timeout <= 600:
+            parser.error("--timeout must be between 1 and 600 seconds")
+    if args.action == "specs" and (not args.account or args.binding or args.machine or args.workspace):
+        parser.error("Usage: igw-client --account ACCOUNT_ID specs")
     if args.action == "select" and args.workspace:
         parser.error("A workspace is already fixed; select creates a new binding without --workspace")
     if args.action == "download":
-        if args.sha256 is not None and (len(args.sha256) != 64 or any(c not in "0123456789abcdefABCDEF" for c in args.sha256)):
+        if args.sha256 is not None and not re.fullmatch("[0-9a-fA-F]{64}", args.sha256):
             parser.error("--sha256 must contain 64 hexadecimal characters")
         if not 0 < args.timeout <= 7200:
             parser.error("--timeout must be between 0 and 7200 seconds")
@@ -141,37 +178,65 @@ def main(argv=None):
     paired_token = profile.get("token") if profile.get("url") == args.url.rstrip("/") else None
     token = os.environ.get("IGW_TOKEN") or paired_token or getpass.getpass("Gateway execution token: ")
     target = {"bindingId": args.binding} if args.binding else {"accountId": args.account, "machineId": args.machine}
-    body, method, path = None, "GET", "/api/v1/machines"
     headers = {"Authorization": "Bearer " + token}
-    from .upstream import NoRedirect
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+    def fetch(path, limit=2 * 1024 * 1024, timeout=10):
+        req = urllib.request.Request(args.url.rstrip("/") + "/api/v1/" + path, headers=headers)
+        with opener.open(req, timeout=timeout) as response:
+            payload = response.read(limit + 1)
+            if len(payload) > limit:
+                raise ValueError("response too large")
+            return json.loads(payload)
+
     workspace = None
-    if args.workspace:
+    if args.workspace or args.action == "use":
+        if args.action == "use" and not paired_token:
+            parser.error("Run igw-client login before saving a profile")
+        error = "workspace_not_found_or_unavailable" if args.workspace else "workspace_profile_failed"
         try:
-            req = urllib.request.Request(args.url.rstrip("/") + "/api/v1/workspaces", headers=headers)
-            with opener.open(req, timeout=10) as response:
-                workspace = next(w for w in json.loads(response.read(2 * 1024 * 1024))["workspaces"] if w["id"] == args.workspace)
-            target = {"bindingId": workspace["bindingId"]}
-        except (OSError, ValueError, KeyError, StopIteration):
-            print("workspace_not_found_or_unavailable", file=sys.stderr)
+            workspaces = {w["id"]: w for w in fetch("workspaces")["workspaces"]}
+            if args.workspace:
+                workspace = workspaces[args.workspace]
+                target = {"bindingId": workspace["bindingId"]}
+            if args.action == "use":
+                if args.id not in workspaces:
+                    parser.error("Workspace not found")
+                error = "workspace_profile_failed"
+                private_json(profile_path, {**profile, "workspaceId": args.id})
+                print("Default workspace saved. Existing tasks remain fixed.")
+                return 0
+        except (OSError, ValueError, KeyError, GatewayError):
+            print(error, file=sys.stderr)
             return 1
-    if args.action == "resources":
-        path = "/api/v1/scheduler/resources"
-        if args.account:
-            path += "?" + urllib.parse.urlencode({"accountId": args.account})
+    if args.action == "run":
+        try:
+            target = resolve_name(fetch("machines", MAX_JSON, 150)["accounts"], args.name)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException, GatewayError) as exc:
+            print(exc.code if isinstance(exc, GatewayError) else "inventory_unavailable", file=sys.stderr)
+            print("Check igw-client machines and use ACCOUNT_ID/MACHINE_ID to disambiguate.", file=sys.stderr)
+            return 1
+    path, method, body = request_plan(parser, args, headers, target, workspace)
+    return send(args, headers, opener, path, method, body)
+
+
+def request_plan(parser, args, headers, target, workspace):
+    body, method = None, "GET"
+    background = args.action == "exec" and args.mode == "background_task"
+    if args.action in ("resources", "machines", "specs"):
+        path = "/api/v1/" + ("scheduler/resources" if args.action == "resources" else args.action)
+        query = {"accountId": args.account} if args.account else {}
+        if args.action == "resources" and args.gpu is not None:
+            query["gpu"] = args.gpu
+        if args.action == "machines" and args.specs:
+            query["specs"] = 1
+        if query:
+            path += "?" + urllib.parse.urlencode(query)
     elif args.action == "schedule":
         path, method = "/api/v1/scheduler/allocate", "POST"
         body = {"leaseSeconds": args.lease_seconds}
         if args.account:
             body["accountIds"] = [args.account]
-    elif args.action == "schedule-exec":
-        path, method = "/api/v1/scheduler/exec", "POST"
-        body = {"argv": args.argv[1:] if args.argv[:1] == ["--"] else args.argv,
-                "timeoutSeconds": args.timeout}
-        if args.account:
-            body["accountIds"] = [args.account]
-        if args.cwd:
-            body["cwd"] = args.cwd
     elif args.action in ("lease-release", "lease-renew"):
         path = "/api/v1/scheduler/" + ("release" if args.action == "lease-release" else "renew")
         method, body = "POST", {"leaseId": args.lease_id}
@@ -184,29 +249,39 @@ def main(argv=None):
         elif args.account:
             body["accountIds"] = [args.account]
         method, path = "POST", "/api/v1/bindings"
-    elif args.action == "exec":
-        command = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
-        body = {"target": target, "argv": command, "timeoutSeconds": args.timeout}
-        if args.cwd:
-            body["cwd"] = args.cwd
-        method, path = "POST", "/api/v1/exec"
-        if args.mode == "background_task":
+    elif args.action in ("exec", "run", "schedule-exec", "test", "git"):
+        argv = args.argv[1:] if args.action != "run" and args.argv[:1] == ["--"] else args.argv
+        body, method = {"argv": argv}, "POST"
+        if args.action in ("test", "git"):
+            if not args.workspace:
+                parser.error("test/git require a workspace")
+            path = "/api/v1/workspaces/" + args.workspace + "/" + args.action
+        elif background:
             if not args.workspace:
                 parser.error("background_task requires --workspace")
-            body = {"mode": "background_task", "workspaceId": args.workspace, "argv": command, "cwd": args.cwd or "."}
-            headers["Idempotency-Key"] = args.submission_id or uuid.uuid4().hex
-            print("Submission ID: " + headers["Idempotency-Key"], file=sys.stderr)
-        elif args.workspace:
-            body.pop("target")
-            path = "/api/v1/workspaces/" + args.workspace + "/exec"
+            path = "/api/v1/exec"
+            body.update(mode="background_task", workspaceId=args.workspace, cwd=args.cwd or ".")
+        else:
+            body["timeoutSeconds"] = args.timeout
+            if args.cwd:
+                body["cwd"] = args.cwd
+            if args.action == "schedule-exec":
+                path = "/api/v1/scheduler/exec"
+                if args.account:
+                    body["accountIds"] = [args.account]
+            elif args.workspace:
+                path = "/api/v1/workspaces/" + args.workspace + "/exec"
+            else:
+                path = "/api/v1/commands" if args.action == "run" and args.timeout > 120 else "/api/v1/exec"
+                body["target"] = target
     elif args.action in ("upload", "download"):
-        path = "/api/v1/file?" + urllib.parse.urlencode(dict(target, path=args.remote))
         if workspace:
-            path = "/api/v1/file?" + urllib.parse.urlencode({"workspaceId": args.workspace, "path": args.remote})
+            target = {"workspaceId": args.workspace}
             base = Path(workspace["localRoot"]).resolve()
             local = args.local.expanduser().resolve()
             if base != local and base not in local.parents:
                 parser.error("Local file must be inside the workspace localRoot")
+        path = "/api/v1/file?" + urllib.parse.urlencode(dict(target, path=args.remote))
         if args.action == "upload":
             method = "PUT"
             headers["Content-Type"] = "application/octet-stream"
@@ -223,11 +298,6 @@ def main(argv=None):
             if not args.binding or not args.name or not args.remote_root:
                 parser.error("workspace add needs --binding, --name and --remote-root")
             body, method = {"name": args.name, "bindingId": args.binding, "remoteRoot": args.remote_root, "localRoot": str(args.local_root)}, "POST"
-    elif args.action in ("test", "git"):
-        if not args.workspace:
-            parser.error("test/git require a workspace")
-        body = {"argv": args.argv[1:] if args.argv[:1] == ["--"] else args.argv}
-        method, path = "POST", "/api/v1/workspaces/" + args.workspace + "/" + args.action
     elif args.action == "task":
         path = "/api/v1/tasks"
         if args.operation == "events":
@@ -264,25 +334,24 @@ def main(argv=None):
             elif args.operation != "status":
                 path += "/" + args.operation
                 body, method = {}, "POST"
-        if method == "POST":
-            headers["Idempotency-Key"] = args.submission_id or uuid.uuid4().hex
-            print("Submission ID: " + headers["Idempotency-Key"], file=sys.stderr)
-    elif args.action == "use":
-        if not paired_token:
-            parser.error("Run igw-client login before saving a profile")
-        req = urllib.request.Request(args.url.rstrip("/") + "/api/v1/workspaces", headers=headers)
-        try:
-            with opener.open(req, timeout=10) as response:
-                if not any(w["id"] == args.id for w in json.loads(response.read(2 * 1024 * 1024))["workspaces"]):
-                    parser.error("Workspace not found")
-            private_json(profile_path, {**profile, "workspaceId": args.id})
-            print("Default workspace saved. Existing tasks remain fixed.")
-            return 0
-        except (OSError, ValueError):
-            print("workspace_profile_failed", file=sys.stderr)
-            return 1
-    elif args.account:
-        path += "?" + urllib.parse.urlencode({"accountId": args.account})
+    if args.action in ("schedule", "schedule-exec") and args.gpu is not None:
+        body["gpu"] = args.gpu
+    if background or args.action == "task" and method == "POST":
+        headers["Idempotency-Key"] = args.submission_id or uuid.uuid4().hex
+        print("Submission ID: " + headers["Idempotency-Key"], file=sys.stderr)
+    return path, method, body
+
+
+def _run_output(stream, text):
+    # Windows pipes can default to a legacy code page, even with a UTF-8 console.
+    if hasattr(stream, "buffer") and not stream.isatty():
+        stream.flush()
+        stream.buffer.write(text.encode("utf-8", "backslashreplace"))
+    else:
+        stream.write(text)
+
+
+def send(args, headers, opener, path, method, body):
     data = body
     if isinstance(body, dict):
         data = json.dumps(body).encode()
@@ -298,53 +367,29 @@ def main(argv=None):
             print("download_destination_exists", file=sys.stderr)
             return 1
         started = time.monotonic()
-        with opener.open(req, timeout=args.timeout if args.action == "download" else 150) as response:
+        timeout = args.timeout if args.action == "download" else 150
+        if args.action == "run":
+            timeout = max(timeout, args.timeout + 60)
+        with opener.open(req, timeout=timeout) as response:
             if args.action == "download":
-                lengths = response.headers.get_all("Content-Length", [])
-                if (response.status != 200 or len(lengths) != 1 or not lengths[0].isascii()
-                        or not lengths[0].isdecimal() or len(lengths[0]) > 20
-                        or response.headers.get("Transfer-Encoding")
-                        or response.headers.get("Content-Encoding", "identity") != "identity"):
-                    raise ValueError("invalid download response")
-                expected, received = int(lengths[0]), 0
-                digest = hashlib.sha256()
-                fd, name = tempfile.mkstemp(prefix="." + args.local.name + ".", suffix=".part", dir=args.local.parent)
-                part = Path(name)
-                # Keep incomplete files, but never treat them as resumable or complete.
-                print("Downloading to " + str(part), file=sys.stderr)
-                with os.fdopen(fd, "wb") as out:
-                    while received < expected:
-                        if time.monotonic() - started >= 7200:
-                            raise ValueError("download deadline exceeded")
-                        chunk = response.read(min(64 * 1024, expected - received))
-                        if not chunk:
-                            raise ValueError("incomplete download")
-                        out.write(chunk)
-                        digest.update(chunk)
-                        received += len(chunk)
-                checksum = digest.hexdigest()
-                if args.sha256 and checksum != args.sha256.lower():
-                    print("download_sha256_mismatch; incomplete file retained: " + str(part), file=sys.stderr)
-                    return 1
-                # POSIX rename replaces existing files; a hard link publishes without
-                # overwriting a destination created while the transfer was running.
-                if os.name == "nt":
-                    os.rename(part, args.local)
-                else:
-                    os.link(part, args.local)
-                    part.unlink()
-                print(json.dumps({"bytes": received, "sha256": checksum,
-                                  "checksumVerified": bool(args.sha256)}))
-                return 0
-            result = response.read(16 * 1024 * 1024 + 1)
-            if len(result) > 16 * 1024 * 1024:
+                return download(args, response, started)
+            result = response.read(MAX_JSON + 1)
+            if len(result) > MAX_JSON:
                 print("gateway_response_too_large", file=sys.stderr)
                 return 1
             value = json.loads(result)
             if args.action == "upload" and (data.transferred != data.length or value.get("size") != data.length or value.get("sha256") != data.sha256.hexdigest()):
                 raise ValueError("upload checksum mismatch")
-            print(json.dumps(value, ensure_ascii=True))
-            if args.action in ("exec", "test", "git", "schedule-exec") and "result" in value:
+            if args.action == "run" and not args.json and "result" in value:
+                result = value["result"]
+                _run_output(sys.stdout, result.get("stdout", ""))
+                _run_output(sys.stderr, result.get("stderr", ""))
+                if result.get("truncated") or result.get("timedOut"):
+                    print("\nGateway: " + value.get("outcome", "") + " truncated=" + str(result.get("truncated"))
+                          + " request=" + value.get("requestId", ""), file=sys.stderr)
+            else:
+                print(json.dumps(value, ensure_ascii=True))
+            if args.action in ("exec", "run", "test", "git", "schedule-exec") and "result" in value:
                 code = value["result"]["exitCode"]
                 return code if 0 <= code <= 255 else 1
             return 0
@@ -374,6 +419,45 @@ def main(argv=None):
     finally:
         if upload_source:
             upload_source.close()
+
+
+def download(args, response, started):
+    lengths = response.headers.get_all("Content-Length", [])
+    if (response.status != 200 or len(lengths) != 1 or not lengths[0].isascii()
+            or not lengths[0].isdecimal() or len(lengths[0]) > 20
+            or response.headers.get("Transfer-Encoding")
+            or response.headers.get("Content-Encoding", "identity") != "identity"):
+        raise ValueError("invalid download response")
+    expected, received = int(lengths[0]), 0
+    digest = hashlib.sha256()
+    fd, name = tempfile.mkstemp(prefix="." + args.local.name + ".", suffix=".part", dir=args.local.parent)
+    part = Path(name)
+    # Keep incomplete files, but never treat them as resumable or complete.
+    print("Downloading to " + str(part), file=sys.stderr)
+    with os.fdopen(fd, "wb") as out:
+        while received < expected:
+            if time.monotonic() - started >= 7200:
+                raise ValueError("download deadline exceeded")
+            chunk = response.read(min(64 * 1024, expected - received))
+            if not chunk:
+                raise ValueError("incomplete download")
+            out.write(chunk)
+            digest.update(chunk)
+            received += len(chunk)
+    checksum = digest.hexdigest()
+    if args.sha256 and checksum != args.sha256.lower():
+        print("download_sha256_mismatch; incomplete file retained: " + str(part), file=sys.stderr)
+        return 1
+    # POSIX rename replaces existing files; a hard link publishes without
+    # overwriting a destination created while the transfer was running.
+    if os.name == "nt":
+        os.rename(part, args.local)
+    else:
+        os.link(part, args.local)
+        part.unlink()
+    print(json.dumps({"bytes": received, "sha256": checksum,
+                      "checksumVerified": bool(args.sha256)}))
+    return 0
 
 
 if __name__ == "__main__":

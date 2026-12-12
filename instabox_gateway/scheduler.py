@@ -9,7 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from .errors import GatewayError
-from .gateway import EXEC_FIELDS, exec_payload, fields, require, text
+from .gateway import EXEC_FIELDS, exec_payload, fields, gpu_spec, require, text
 from .store import now
 
 # Executed on the selected machine via InstaBox's existing /exec API.
@@ -91,9 +91,9 @@ class Scheduler:
                 value = metrics.get(name)
                 require(type(value) in (int, float) and 0 <= value <= (100 if name != "loadPerCpu" else 1e6),
                         "idle_probe_failed", 502)
-            require(metrics.get("gpuBusy") is None or type(metrics["gpuBusy"]) is bool,
+            require("gpuBusy" in metrics and (metrics["gpuBusy"] is None or type(metrics["gpuBusy"]) is bool),
                     "idle_probe_failed", 502)
-            if metrics["gpuBusy"] is True:
+            if metrics.get("gpuBusy") is True:
                 return {"idle": False, "reason": "gpu_process_active", "metrics": metrics}
             if metrics["cpuPercent"] > CPU_MAX or metrics["loadPerCpu"] > LOAD_PER_CPU_MAX:
                 return {"idle": False, "reason": "cpu_busy", "metrics": metrics}
@@ -104,10 +104,11 @@ class Scheduler:
             # A missing, malformed, timed-out or unauthorized probe is never idle.
             return {"idle": False, "reason": "probe_unavailable", "metrics": None}
 
-    def resources(self, account_ids=None):
+    def resources(self, account_ids=None, gpu=None):
         account_ids = self._accounts_filter(account_ids)
         accounts = {a["id"]: a for a in self.g.accounts()}
-        inventory = self.g.inventory()
+        model, count = gpu_spec(gpu) if gpu is not None else (None, 0)
+        inventory = self.g.inventory(specs=True) if model else self.g.inventory()
         resources = []
         probe_jobs = []
         for row in inventory["accounts"]:
@@ -115,9 +116,14 @@ class Scheduler:
             if not account or (account_ids is not None and account["id"] not in account_ids):
                 continue
             for machine in row["machines"]:
+                spec = machine.get("spec", {})
+                if model and (spec.get("gpuType") != model or type(spec.get("gpus")) is not int or spec["gpus"] < count):
+                    continue
                 item = {"accountId": account["id"], "machineId": machine["id"],
                         "accountPriority": account["priority"], "state": machine["state"],
                         "idle": False, "metrics": None, "reason": "not_running"}
+                if model:
+                    item["spec"] = spec
                 resources.append(item)
                 if not row["complete"]:
                     item["reason"] = "inventory_unavailable"
@@ -128,13 +134,19 @@ class Scheduler:
                 elif account["scopes"] is not None and not {"machines:exec", "machines:write"}.intersection(account["scopes"]):
                     item["reason"] = "exec_scope_missing"
                 elif machine["state"] == "running":
-                    probe_jobs.append(item)
+                    runtime = machine.get("runtime", {})
+                    if model and (runtime.get("ready") is False or runtime.get("hostUnreachable")):
+                        item["reason"] = "not_ready"
+                    else:
+                        probe_jobs.append(item)
         with ThreadPoolExecutor(max_workers=8) as pool:
             results = list(pool.map(lambda m: self._probe(m["accountId"], m["machineId"]), probe_jobs))
         with self.g.lock:
             occupied = self._active_targets()
             for item, probe in zip(probe_jobs, results):
                 item.update(probe)
+                if model and item["idle"] and item["metrics"].get("gpuBusy") is not False:
+                    item.update(idle=False, reason="gpu_probe_unavailable")
                 if (item["accountId"], item["machineId"]) in occupied:
                     item.update(idle=False, reason="reserved_or_task_active")
         return {"resources": resources, "complete": inventory["complete"],
@@ -142,11 +154,12 @@ class Scheduler:
                            "loadPerCpuMax": LOAD_PER_CPU_MAX}}
 
     def allocate(self, body):
-        fields(body, ("accountIds", "leaseSeconds"))
+        fields(body, ("accountIds", "leaseSeconds", "gpu"))
         account_ids = self._accounts_filter(body.get("accountIds"))
         lease_seconds = body.get("leaseSeconds", 900)
         require(type(lease_seconds) is int and 30 <= lease_seconds <= 3600, "invalid_lease_seconds")
-        scanned = self.resources(account_ids)["resources"]
+        gpu = text(body["gpu"]) if "gpu" in body else None
+        scanned = self.resources(account_ids, gpu)["resources"]
         options = sorted((r for r in scanned if r["idle"]),
                          key=lambda r: (r["accountPriority"], r["metrics"]["cpuPercent"],
                                         r["accountId"], r["machineId"]))
@@ -209,10 +222,11 @@ class Scheduler:
                 self.g.store.put("scheduler_lease", lease_id, lease)
 
     def execute(self, body):
-        fields(body, ("accountIds", *EXEC_FIELDS))
+        fields(body, ("accountIds", "gpu", *EXEC_FIELDS))
         payload = exec_payload(body)
         timeout = payload["timeoutSeconds"]
-        chosen = self.allocate({"accountIds": body.get("accountIds"), "leaseSeconds": max(180, timeout + 60)})
+        filters = {k: body[k] for k in ("accountIds", "gpu") if k in body}
+        chosen = self.allocate(dict(filters, leaseSeconds=max(180, timeout + 60)))
         lease_id = chosen["lease"]["id"]
         scheduling = {"leaseId": lease_id, "bindingId": chosen["binding"]["id"], "leaseReleased": False}
         try:

@@ -17,6 +17,17 @@ const state = {
 };
 const controllers = new Set();
 const errors = {
+  spend_limit_reached: translate("已达到消费上限，请在官方账单页核对预算或欠款。"),
+  subscription_required: translate("请检查工作区订阅及租期。"),
+  payment_method_required: translate("请在官方账单页设置付款方式。"),
+  payment_failed: translate("扣款失败，请在官方账单页检查付款方式。"),
+  credit_exhausted: translate("免费时长或额度不足，请核对用量与费用。"),
+  early_allowance_ended: translate("早期免费配额已结束，请先暂停其他运行实例。"),
+  no_capacity: translate("当前没有可用容量，可尝试加入队列。"),
+  spec_not_allowed: translate("账号不支持所选规格。"),
+  template_not_allowed: translate("当前账号无权使用该模板。"),
+  template_unavailable: translate("没有可用模板，请稍后重试。"),
+  operation_unresolved: translate("本次操作的结果未知，请先核对实例与最近请求。"),
   local_directory_unavailable: translate("本机目录不可用，请检查路径和系统权限。"),
   local_directory_required: translate("本机目录不可用，请检查路径和系统权限。"),
   local_file_exists: translate("本机已有同名文件，请选择其他目录；原文件未改动。"),
@@ -51,6 +62,8 @@ class ApiError extends Error {
 }
 function message(error) {
   if (error.code === "stale_session") return "";
+  if (error.outcome === "UNKNOWN" && $("compute-dialog").open)
+    return join(translate("本次操作的结果未知，请先核对实例与最近请求。")," [",error.code,"] ",error.requestId || "");
   return error instanceof ApiError ? join(error.localizedMessage, ` [${error.code}]`, error.requestId ? join(" · ", translate("请求 {id}", {id:error.requestId})) : "") : translate("输入或操作无法完成，请检查当前字段。");
 }
 function feedback(id, text, kind = "") { setText($(id), text); $(id).className = "feedback" + (kind ? " " + kind : ""); }
@@ -70,14 +83,14 @@ function button(label, action, kind = "secondary", disabled = false) {
 }
 async function busy(control, action, errorId = "notice") {
   if (control.disabled) return;
-  const epoch = state.epoch, old = window.I18n.value(control);
+  const epoch = state.epoch;
   control.disabled = true; control.setAttribute("aria-busy", "true");
   try { await action(); } catch (error) { if (epoch === state.epoch) feedback(errorId, message(error)); }
-  finally { if (epoch === state.epoch) { control.disabled = false; setText(control, old); control.removeAttribute("aria-busy"); } }
+  finally { if (epoch === state.epoch) { control.disabled = false; control.removeAttribute("aria-busy"); } }
 }
 function connection(ok) {
   state.offline = !ok;
-  setText($("connection"), ok ? join(translate("本地 API 可达 · "), new Date().toLocaleTimeString(window.I18n.locale, {hour12: false})) : translate("无法连接本地 API · 当前数据可能过期"));
+  setText($("connection"), ok ? translate("本地服务已连接") : translate("无法连接本地 API · 当前数据可能过期"));
   $("connection").classList.toggle("offline", !ok);
   updateExecute();
 }
@@ -109,11 +122,14 @@ function closeNav(focus = false) {
 }
 function route(focus = true) {
   if (!state.token) return;
-  const page = ["instances", "accounts", "execution", "tasks", "files", "drive", "settings"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "instances";
-  for (const name of ["instances", "accounts", "execution", "tasks", "files", "drive", "settings"]) $("page-" + name).hidden = name !== page;
+  const pages = Array.from(document.querySelectorAll("[data-page]"), n => n.dataset.page);
+  const page = pages.includes(location.hash.slice(1)) ? location.hash.slice(1) : "instances";
+  for (const name of pages) $("page-" + name).hidden = name !== page;
   document.querySelectorAll("[data-page]").forEach(n => { if (n.dataset.page === page) n.setAttribute("aria-current", "page"); else n.removeAttribute("aria-current"); });
   closeNav();
-  if (focus) $("main").focus({preventScroll: true});
+  if (focus) notice("");
+  if (page === "billing") billing.sync();
+  if (focus) { $("main").focus({preventScroll: true}); window.scrollTo(0,0); }
 }
 function go(page) { if (location.hash === "#" + page) route(); else location.hash = page; }
 function openDialog(id) { const d = $(id); if (!d.open) d.showModal(); }
@@ -147,9 +163,7 @@ $("action-dialog").addEventListener("close", () => { pendingAction = null; });
 async function loadAccounts() {
   try {
     const data = await api("/api/admin/accounts"); state.accounts = data.accounts; feedback("accounts-error", "");
-    const filter = $("account-filter"), previous = filter.value;
-    filter.replaceChildren(new Option(translate("全部账号"), ""), ...state.accounts.map(a => new Option(a.alias + " · " + a.id.slice(-6), a.id)));
-    filter.value = state.accounts.some(a => a.id === previous) ? previous : "";
+    accountOptions(); billing.sync();
     renderAccounts(); renderInventory(); renderTarget(); renderRequests();
   } catch (error) { if (error.code !== "stale_session") feedback("accounts-error", join(message(error), translate(" 已显示的数据可能过期。"))); }
 }
@@ -157,7 +171,7 @@ let inventoryRead = 0;
 async function loadInventory(accountId = "") {
   const read = ++inventoryRead;
   try {
-    const data = await api("/api/v1/machines" + (accountId ? "?accountId=" + encodeURIComponent(accountId) : ""));
+    const data = await api("/api/v1/machines?specs=1" + (accountId ? "&accountId=" + encodeURIComponent(accountId) : ""));
     if (read !== inventoryRead) return;
     state.inventory = accountId ? [...state.inventory.filter(r => r.accountId !== accountId), ...data.accounts] : data.accounts;
     feedback("inventory-error", ""); renderInventory(); renderAccounts(); renderTarget();
@@ -200,7 +214,13 @@ async function refresh() {
 }
 function resources() { return state.inventory.flatMap(row => row.machines.map(machine => ({row, machine}))); }
 function source(row) { return (row.complete ? translate("最新读取") : row.cached ? translate("缓存，仅供查看") : translate("无可用数据")) + " · " + date(row.checkedAt); }
-function stateLabel(m, row) { return (!row.complete ? translate("上次观察：") : "") + ({running: translate("运行"), suspended: translate("暂停")}[m.state] || translate("其他：") + m.state); }
+const machineStates = {running:"运行", suspended:"暂停", stopped:"已停止", queued:"排队中", creating:"创建中", starting:"启动中", stopping:"停止中", failed:"失败"};
+const hardware = m => m.template?.id === "macos" ? "macOS" : m.spec?.gpus || m.spec?.gpuType ? "GPU" : m.spec?.vcpus ? "CPU" : "";
+const statusOf = m => m.queue?.state === "queued" ? "queued" : m.state;
+function stateLabel(m, row) {
+  const status = statusOf(m);
+  return join(row.complete ? "" : translate("上次观察："), translate(machineStates[status] || status), m.queue?.position ? " #" + m.queue.position : "");
+}
 function restriction({machine: m, row}) {
   if (m.protected || state.protections.some(p => p.id === m.id)) return translate("已保护 · 仅查看元数据");
   if (!account(row.accountId)?.enabled) return translate("账号已停用或尚未读取");
@@ -208,51 +228,106 @@ function restriction({machine: m, row}) {
   return "";
 }
 function empty(title, description, action) {
-  const n = el("div", undefined, "empty"); n.append(el("h2", title), el("p", description)); if (action) n.append(action); return n;
+  const n = el("div", undefined, "empty");
+  n.append(el("h2", title), el("p", description));
+  if (action) n.append(action);
+  return n;
 }
-function appendCell(row, value) { const td = el("td"); td.append(value instanceof Node ? value : el("span", value)); row.append(td); return td; }
-function nameBlock(name, id) { const n = el("div"); n.append(el("strong", name), el("small", id, "mono")); return n; }
-function statusBlock(item) {
-  const {machine: m, row} = item, n = el("div");
-  n.append(badge(stateLabel(m, row), row.complete && m.state === "running" ? "success" : ""));
-  const why = restriction(item); if (why) n.append(el("small", why)); return n;
+function nameBlock(name, id) {
+  const n = el("div");
+  n.append(el("strong", name), el("small", id, "mono"));
+  return n;
 }
+function sizeLabel(s = {}) {
+  return [s.vcpus && s.vcpus + " vCPU", s.memMiB && s.memMiB / 1024 + " GiB"].filter(Boolean).join(" · ");
+}
+function deviceName(m) {
+  return hardware(m) === "GPU" ? (m.spec.gpus || 1) + " × " + (m.spec.gpuType || "GPU").toUpperCase() : m.template?.id || hardware(m) || "—";
+}
+function selectMachine(item) {
+  $("machine-dialog").close();
+  return changeTarget(() => bind({target:{accountId:item.row.accountId, machineId:item.machine.id}}));
+}
+const filters = ["account-filter","state-filter","protection-filter","hardware"];
 function renderInventory() {
-  const complete = state.inventory.filter(r => r.complete), current = complete.flatMap(r => r.machines), cached = state.inventory.filter(r => !r.complete).flatMap(r => r.machines);
-  const summary = el("div", undefined, "summary-title"); summary.append(el("strong", translate("{complete} / {total} 个接入账号完整读取", {complete:complete.length,total:state.accounts.length})), el("small", state.inventory.length ? translate("数量基于本次完整读取资源；缓存单列，不代表当前可用。") : translate("尚未取得资源列表")));
-  $("inventory-summary").replaceChildren(summary, badge(translate("{count} 运行", {count:current.filter(m => m.state === "running").length}), "success"), badge(translate("{count} 暂停", {count:current.filter(m => m.state === "suspended").length})), badge(translate("{count} 已保护", {count:resources().filter(x => x.machine.protected).length})), badge(translate("{count} 缓存", {count:cached.length}), cached.length ? "warning" : ""));
+  const entries = resources(), current = entries.filter(x => x.row.complete);
+  const running = current.filter(x => x.machine.state === "running").length;
+  const gpu = current.filter(x => hardware(x.machine) === "GPU").length;
+  const cached = entries.length - current.length;
+  const noAccounts = !state.accounts.length;
+  $("filters").hidden = !entries.length;
+  $("new-machine").hidden = $("catalog").hidden = noAccounts;
+  $("inventory-summary").replaceChildren();
+  if (!noAccounts) {
+    setText($("inventory-summary"), join(translate("{count} 台实例",{count:current.length}), "  ·  ",
+      translate("{count} 运行",{count:running}), "  ·  ", gpu, " GPU",
+      cached ? join("  ·  ", translate("{count} 缓存",{count:cached})) : ""));
+  }
   $("inventory-errors").replaceChildren();
   for (const r of state.inventory.filter(r => !r.complete)) {
-    const n = el("div", undefined, "info-box warning"); n.append(el("strong", translate("{account} · 资源读取未完成", {account:alias(r.accountId)})), el("p", (r.error?.code || "unknown") + " · " + source(r)), button(translate("重新读取此账号"), () => loadInventory(r.accountId))); $("inventory-errors").append(n);
+    const n = el("div", undefined, "info-box warning");
+    n.append(el("strong", translate("{account} · 资源读取未完成", {account:alias(r.accountId)})),
+      el("p", (r.error?.code || "unknown") + " · " + source(r)), button(translate("重新读取此账号"), () => loadInventory(r.accountId)));
+    $("inventory-errors").append(n);
   }
-  const query = $("machine-search").value.toLocaleLowerCase(), aid = $("account-filter").value, filter = $("state-filter").value, protection = $("protection-filter").value;
-  const rows = resources().filter(({row, machine: m}) => (!aid || aid === row.accountId) && (!filter || (filter === "other" ? !["running", "suspended"].includes(m.state) : m.state === filter)) && (!protection || (protection === "protected") === !!m.protected) && (!query || (m.name + " " + m.id).toLocaleLowerCase().includes(query)));
-  rows.sort((a,b) => state.direction * (state.sort === "name" ? (a.machine.name || a.machine.id).localeCompare(b.machine.name || b.machine.id) : alias(a.row.accountId).localeCompare(alias(b.row.accountId))));
+  const search = $("machine-search").value.trim().toLowerCase();
+  const [aid, status, protection, device] = filters.map(id => $(id).value);
+  const rows = entries.filter(({row,machine:m}) =>
+    (!aid || aid === row.accountId) && (!device || device === hardware(m)) &&
+    (!status || (status === "other" ? !["running","suspended","stopped","queued"].includes(statusOf(m)) : statusOf(m) === status)) &&
+    (!protection || (protection === "protected") === !!m.protected) &&
+    [m.name, m.id, alias(row.accountId), deviceName(m), hardware(m)].join(" ").toLowerCase().includes(search));
+  const list = $("inventory");
+  if (noAccounts) {
+    list.replaceChildren(empty(translate("连接第一个账号"), translate("添加 InstaBox API Key，在这里查看实例、运行命令和管理文件。"),
+      button(translate("添加账号"), () => openAccount(), "plus")));
+    return;
+  }
   if (!rows.length) {
-    const title = !state.accounts.length ? translate("尚无账号接入") : translate("没有符合条件的实例");
-    const description = state.inventory.some(r => !r.complete) ? translate("部分账号读取失败；没有显示的资源不等于账号无机器。") : translate("尝试调整筛选；有效账号可以暂时没有机器。");
-    $("inventory").replaceChildren(empty(title, description, !state.accounts.length ? button(translate("添加账号"), () => { go("accounts"); openAccount(); }) : undefined)); return;
+    const clear = button(translate("清除筛选"), () => {
+      for (const id of [...filters,"machine-search"]) $(id).value = "";
+      renderInventory();
+    });
+    list.replaceChildren(empty(translate("没有符合条件的实例"), state.inventory.some(r => !r.complete)
+      ? translate("部分账号读取失败；没有显示的资源不等于账号无机器。")
+      : translate("尝试调整筛选；有效账号可以暂时没有机器。"), entries.length ? clear : null));
+    return;
   }
-  const wrap = el("div", undefined, "table-wrap resource-desktop"), table = el("table"), head = el("thead"), hr = el("tr"), body = el("tbody"), mobile = el("div", undefined, "resource-mobile");
-  for (const [key,label] of [["name",translate("实例")],["account",translate("账号")],["",translate("状态 / 限制")],["",translate("数据来源")],["",translate("操作")]]) {
-    const th = el("th"); th.scope = "col";
-    if (key) {
-      th.setAttribute("aria-sort", state.sort === key ? state.direction === 1 ? "ascending" : "descending" : "none");
-      const sort = button(label + (state.sort === key ? state.direction === 1 ? " ↑" : " ↓" : ""), () => {
-        state.direction = state.sort === key ? -state.direction : 1; state.sort = key; renderInventory();
-        document.querySelector('[data-sort="' + key + '"]')?.focus();
-      }, "ghost");
-      sort.dataset.sort = key; th.append(sort);
-    } else setText(th, label);
-    hr.append(th);
+  const sortKey = x => state.sort === "name" ? x.machine.name || x.machine.id : alias(x.row.accountId);
+  rows.sort((a,b) => state.direction * sortKey(a).localeCompare(sortKey(b)));
+  const head = el("div", undefined, "machine-row column-titles");
+  for (const [key,label] of [["name","实例"],["","配置"],["account","账号"],["","状态"],["","操作"]]) {
+    if (!key) { head.append(el("span", translate(label))); continue; }
+    const sort = button(join(translate(label), state.sort === key ? state.direction === 1 ? " ↑" : " ↓" : ""), () => {
+      state.direction = state.sort === key ? -state.direction : 1;
+      state.sort = key;
+      renderInventory();
+      list.querySelector('[data-sort="' + key + '"]').focus();
+    }, "ghost");
+    sort.dataset.sort = key;
+    head.append(sort);
   }
-  head.append(hr);
+  list.replaceChildren(head);
   for (const item of rows) {
-    const {row, machine: m} = item, tr = el("tr");
-    appendCell(tr, nameBlock(m.name || m.id, m.id)); appendCell(tr, nameBlock(alias(row.accountId), row.accountId)); appendCell(tr, statusBlock(item)); appendCell(tr, source(row)); appendCell(tr, button(translate("查看详情"), () => showMachine(item))); body.append(tr);
-    const card = el("article", undefined, "machine-card"); card.append(el("small", alias(row.accountId)), el("h3", m.name || m.id), el("code", m.id), statusBlock(item), el("p", source(row), "hint"), button(translate("查看详情"), () => showMachine(item))); mobile.append(card);
+    const {machine:m, row} = item, why = restriction(item), line = el("article", undefined, "machine-row");
+    const name = button(m.name || m.id, () => showMachine(item), "text-link");
+    const identity = el("div", undefined, "identity"), title = el("div");
+    title.append(name, el("small", m.id, "mono"));
+    identity.append(el("span", undefined, "chip-icon " + hardware(m)), title);
+    const owner = el("div", alias(row.accountId), "owner");
+    owner.title = row.accountId + " · " + source(row);
+    const status = el("div", undefined, "status");
+    status.append(badge(stateLabel(m,row), row.complete && m.state === "running" ? "success" : ""));
+    if (why) status.append(el("small", why));
+    const controls = actions();
+    if (!why && m.state === "running") controls.append(button(translate("执行"), () => selectMachine(item), "secondary", state.executing || state.selecting));
+    const details = button("•••", () => showMachine(item), "ghost more");
+    details.title = String(translate("查看详情"));
+    details.setAttribute("aria-label", details.title + " · " + (m.name || m.id));
+    controls.append(details);
+    line.append(identity, nameBlock(deviceName(m), sizeLabel(m.spec)), owner, status, controls);
+    list.append(line);
   }
-  table.append(head,body); wrap.append(table); $("inventory").replaceChildren(wrap,mobile);
 }
 function pair(label, value, code = false) {
   const n = el("div", undefined, "data-pair"); n.append(el("dt", label), el("dd", value, code ? "code" : "")); return n;
@@ -260,10 +335,16 @@ function pair(label, value, code = false) {
 function showMachine(item) {
   state.detail = item; const {row, machine: m} = item, a = account(row.accountId), why = restriction(item), list = el("dl", undefined, "detail-list");
   list.append(pair(translate("机器"), m.name || m.id), pair(translate("机器 ID"), m.id, true), pair(translate("账号 / 接入 ID"), alias(row.accountId) + " / " + row.accountId), pair(translate("状态"), stateLabel(m,row)), pair(translate("数据来源"), source(row)), pair(translate("组织上下文"), m.orgId || a?.orgId || translate("个人默认上下文")), pair(translate("访问"), why || translate("未受保护；执行前由服务重新校验")));
+  describeMachine(list, m);
+  list.append(pair(translate("运行估价"), billing.quote(m)));
   if (m.operationId) list.append(pair(translate("上游 operationId"), m.operationId, true));
   const block = el("div", undefined, "inline-actions");
+  machineActions(item, block, why);
+  if (a?.enabled) block.append(button(translate("用量与费用"), () => {
+    $("machine-dialog").close(); billing.select(a.id);
+  }));
   block.append(button(translate("重新读取账号"), () => loadInventory(row.accountId)));
-  if (!why && m.state === "running") block.append(button(translate("固定此目标"), () => { $("machine-dialog").close(); changeTarget(() => bind({target: {accountId: row.accountId, machineId: m.id}})); }, "", state.executing || state.selecting));
+  if (!why && m.state === "running") block.append(button(translate("固定此目标"), () => selectMachine(item), "", state.executing || state.selecting));
   else if (!why && m.state === "suspended") block.append(button(translate("恢复此实例…"), () => { $("machine-dialog").close(); beginResume(item); }, "", !state.settings?.allowResume || !!state.resume && !["succeeded","failed","FAILED"].includes(state.resume.record.state)));
   if (!m.protected) block.append(button(translate("加入保护清单"), async () => { await protect(m.id, true); $("machine-dialog").close(); }));
   $("machine-detail").replaceChildren(list, el("p", why || (m.state === "suspended" && !state.settings?.allowResume ? translate("恢复策略关闭。请在设置中显式开启，再单独确认本次恢复。") : translate("共享机器，无独占保证。固定目标后不会因筛选或优先级变更迁移。")), "hint"), block); openDialog("machine-dialog");
@@ -299,7 +380,7 @@ $("account-form").addEventListener("submit", async event => {
   const method = accountMode === "add" ? "POST" : accountMode === "edit" ? "PATCH" : "PUT";
   const path = "/api/admin/accounts" + (editingAccount ? "/" + editingAccount.id + (accountMode === "key" ? "/key" : "") : "");
   f.elements.key.value = ""; setDialogBusy(dialog,true); feedback("account-error",accountMode === "edit" ? translate("正在保存…") : translate("正在校验身份与完整机器列表…"),"warning");
-  try { await api(path,method,body); if (epoch !== state.epoch) return; dialog.close(); await loadAccounts(); await loadInventory(); notice(translate("账号信息已保存。身份及列表校验不代表拥有全部执行权限。"),"success"); }
+  try { await api(path,method,body); if (epoch !== state.epoch) return; dialog.close(); await Promise.all([loadAccounts(), loadInventory()]); notice(translate("账号信息已保存。身份及列表校验不代表拥有全部执行权限。"),"success"); }
   catch(error) { if (epoch === state.epoch) feedback("account-error",message(error)); }
   finally { if (epoch === state.epoch) setDialogBusy(dialog,false); }
 });
@@ -318,7 +399,7 @@ async function bind(body) {
   try {
     const data = await api("/api/v1/bindings","POST",body);
     state.target = {...data.binding,machine:data.machine};
-    renderTarget(); go("execution"); setExecutionTab(false); notice(translate("已固定目标。之后的账号筛选不会改变此绑定。"),"success");
+    renderTarget(); go("execution"); setExecutionTab(false); notice("");
   } finally { if (epoch === state.epoch) { state.selecting = false; if (state.token) renderTarget(); } }
 }
 function targetBlocked() {
@@ -343,7 +424,12 @@ function renderTarget() {
     container.replaceChildren(text,actions(button(translate("去实例页选择"),()=>go("instances")),button(translate("自动选择运行实例"),openAuto,"",state.selecting || state.executing))); updateExecute(); return;
   }
   const t = state.target, text = el("div",undefined,"target-info"), reason = targetBlocked();
-  text.append(el("p","FIXED TARGET","eyebrow"),el("h2",alias(t.accountId)+" / "+(t.machine.name || t.machineId)),el("code",t.accountId+" / "+t.machineId),el("small",translate("绑定 ")+t.id+" · "+(t.reason === "explicit" ? translate("显式选择") : translate("账号优先级与稳定顺序"))),el("small",reason || translate("共享机器，无独占保证；执行前由服务再次校验。")));
+  const info=el("details");
+  info.append(el("summary",t.accountId+" / "+t.machineId,"mono"),el("code",join(translate("绑定 "),t.id)),
+    el("small",translate(t.reason === "explicit" ? "显式选择" : "账号优先级与稳定顺序")),
+    el("small",translate("共享机器，无独占保证；执行前由服务再次校验。")));
+  text.append(el("h2",alias(t.accountId)+" / "+(t.machine.name || t.machineId)),info);
+  if(reason)text.append(el("small",reason,"warning"));
   container.replaceChildren(text,actions(button(translate("更换目标"),()=>{ go("instances"); notice(translate("请选择新实例；现有固定目标保持不变。")); },"secondary",state.executing || state.selecting),button(translate("自动选择…"),()=>changeTarget(openAuto),"secondary",state.executing || state.selecting))); updateExecute();
 }
 function openAuto() {
@@ -381,7 +467,7 @@ function commandBody() {
     if(!Array.isArray(argv)||!argv.length||argv.length>4096||argv.some(a=>typeof a!=="string")||!argv[0]||argv.reduce((n,a)=>n+size(a)+1,0)>65536)throw new ApiError("invalid_argv");
     body.argv=argv;
   } else {if(!text||size(text)>65536)throw new ApiError("invalid_command");body.cmd=text;}
-  if(!Number.isInteger(body.timeoutSeconds)||body.timeoutSeconds<1||body.timeoutSeconds>120)throw new ApiError("invalid_timeout");
+  if(!Number.isInteger(body.timeoutSeconds)||body.timeoutSeconds<1||body.timeoutSeconds>600)throw new ApiError("invalid_timeout");
   if($("exec-cwd").value)body.cwd=$("exec-cwd").value;
   if($("exec-stdin").value){if(size($("exec-stdin").value)>1048576)throw new ApiError("stdin_too_large");body.stdin=$("exec-stdin").value;}
   if($("exec-envs").value){
@@ -391,7 +477,7 @@ function commandBody() {
   if(size(JSON.stringify(body))>2*1024*1024)throw new ApiError("request_too_large");
   return body;
 }
-Object.assign(errors,{invalid_argv:translate("argv 需为非空 JSON 字符串数组，合计最多 64KiB。"),invalid_command:translate("命令不能为空且不得超过 64KiB。"),invalid_timeout:translate("超时需为 1–120 秒整数。"),stdin_too_large:translate("stdin 不得超过 1MiB。"),invalid_envs:translate("环境变量需为字符串值 JSON 对象，最多 256 项，键名与值长度需符合约束。"),request_too_large:translate("请求 JSON 不得超过 2MiB。")});
+Object.assign(errors,{invalid_argv:translate("argv 需为非空 JSON 字符串数组，合计最多 64KiB。"),invalid_command:translate("命令不能为空且不得超过 64KiB。"),invalid_timeout:translate("超时需为 1–600 秒整数。"),stdin_too_large:translate("stdin 不得超过 1MiB。"),invalid_envs:translate("环境变量需为字符串值 JSON 对象，最多 256 项，键名与值长度需符合约束。"),request_too_large:translate("请求 JSON 不得超过 2MiB。")});
 $("exec-form").addEventListener("submit",async event=>{
   event.preventDefault();if(state.executing || state.selecting || targetBlocked() || state.offline)return;
   let body;try{body=commandBody();}catch(error){feedback("exec-error",message(error));return;}
@@ -400,7 +486,7 @@ $("exec-form").addEventListener("submit",async event=>{
   $("result-badge").replaceWith(Object.assign(outcomeBadge("ACCEPTED"),{id:"result-badge"}));
   $("result-meta").replaceChildren(el("p",alias(target.accountId)+" / "+target.machineId));setText($("output"),translate("等待完整响应，不提供实时日志…"));$("copy-output").disabled=true;updateExecute();renderTarget();
   try{
-    const data=await api("/api/v1/exec","POST",body);
+    const data=await api(body.timeoutSeconds > 120 ? "/api/v1/commands" : "/api/v1/exec","POST",body);
     state.output={...data,elapsed:((performance.now()-started)/1000).toFixed(1),target};
   }catch(error){
     if(epoch!==state.epoch)return;
@@ -435,22 +521,25 @@ function renderOutput(){
 function renderRequests(){
   const query=$("request-search").value.toLocaleLowerCase(),rows=state.requests.filter(r=>[r.id,r.action,r.accountId,alias(r.accountId),r.machineId,r.outcome,r.error].join(" ").toLocaleLowerCase().includes(query));
   if(!rows.length){$("requests").replaceChildren(empty(translate("暂无匹配的请求记录"),translate("仅筛选最近 100 条已接受请求；校验阶段拒绝的操作可能没有请求记录。")));return;}
-  const wrap=el("div",undefined,"table-wrap history-desktop"),table=el("table"),head=el("thead"),tr=el("tr"),body=el("tbody"),mobile=el("div");
-  for(const text of [translate("接受时间"),translate("动作 / 请求 ID"),translate("账号 / 机器"),translate("结果 / 元数据")]){const th=el("th",text);th.scope="col";tr.append(th);}head.append(tr);
-  for(const r of rows){
-    const row=el("tr"),details=el("div");details.append(outcomeBadge(r.outcome));
-    for(const [k,v]of Object.entries(r).filter(([k])=>["exitCode","timedOut","truncated","error","operationId","finishedAt"].includes(k)))details.append(el("small",k+": "+(k==="finishedAt" ? date(v):v),"mono"));
-    appendCell(row,date(r.acceptedAt));appendCell(row,nameBlock(r.action,r.id));appendCell(row,nameBlock(alias(r.accountId),r.accountId+" / "+r.machineId));appendCell(row,details);body.append(row);
-    const card=el("article",undefined,"panel request-card");card.append(el("small",date(r.acceptedAt)),el("h3",r.action+" · "+alias(r.accountId)),el("p",r.machineId,"mono"),details.cloneNode(true),el("small",r.id,"mono"));mobile.append(card);
-  }
-  table.append(head,body);wrap.append(table);$("requests").replaceChildren(wrap,mobile);
+  $("requests").replaceChildren(...rows.map(r => {
+    const line = el("article", undefined, "request-card"), details = el("div");
+    details.append(outcomeBadge(r.outcome));
+    for (const k of ["exitCode","timedOut","truncated","error","operationId","finishedAt"]) {
+      if (k in r) details.append(el("small", k + ": " + (k === "finishedAt" ? date(r[k]) : r[k]), "mono"));
+    }
+    line.append(nameBlock(r.action, r.id), nameBlock(alias(r.accountId), r.accountId + " / " + (r.machineId || "—")),
+                el("small", date(r.acceptedAt)), details);
+    if (r.operationId && !["resume","exec"].includes(r.action))
+      details.append(button(translate("查询原操作"), () => checkOperation(r.accountId, r.operationId), "ghost"));
+    return line;
+  }));
 }
 
 // Resume follows exactly one explicit target and its original operation.
 function beginResume(item){
   if(!state.settings?.allowResume){notice(translate("恢复策略未开启。请在设置中检查，开启策略本身不会恢复机器。"));return;}
   const {row,machine:m}=item;
-  confirmAction(translate("显式恢复这台暂停实例"),[alias(row.accountId)+" / "+m.id,translate("本次允许恢复，可能增加运行时间。禁用 Vault 投递。恢复后保留原目标，不会自动执行命令。")],async()=>{
+  confirmAction(translate("显式恢复这台暂停实例"),[alias(row.accountId)+" / "+m.id,billing.quote(m),translate("本次允许恢复，可能增加运行时间。禁用 Vault 投递。恢复后保留原目标，不会自动执行命令。")],async()=>{
     const id="ui-"+crypto.randomUUID();
     // Keep the intent even when the browser loses the response. Never generate
     // another key automatically or submit the same action to another machine.
@@ -508,7 +597,7 @@ function logout(){
   for(const f of document.querySelectorAll("form"))f.reset();
   document.querySelectorAll('input[type="search"]').forEach(n=>n.value="");
   $("account-filter").replaceChildren(new Option(translate("全部账号"), ""));
-  $("state-filter").value="";$("protection-filter").value="";
+  for(const id of filters)$(id).value="";
   editingAccount=null;accountMode="add";pendingAction=null;
   for(const id of ["accounts","inventory","requests","target","resume-status","machine-detail","protections","result-meta","inventory-errors","action-description","auto-accounts"])$(id).replaceChildren();
   document.querySelectorAll(".feedback").forEach(n=>setText(n,""));
@@ -517,9 +606,9 @@ function logout(){
 }
 async function enterConsole(csrf) {
   state.epoch++; state.csrf=csrf; state.token="session";
-  const data=await api("/api/admin/accounts");state.accounts=data.accounts;
   $("login").hidden=true;$("workspace").hidden=false;$("local-address").textContent=location.host;
-  setText($("client-help"),"igw-client login\nigw-client workspace list\nigw-client use WORKSPACE_ID\nigw-client exec -- printf hello\nigw-client exec --mode background_task -- python3 build.py");
+  const custom = location.port !== "18761" ? " --url http://127.0.0.1:"+location.port : "";
+  setText($("client-help"),"igw-client"+custom+" login\nigw-client machines --specs\nigw-client run ACCOUNT/MACHINE -- printf hello");
   route();renderTarget();window.dispatchEvent(new Event("igw:login"));await refresh();
 }
 $("login-form").addEventListener("submit",async event=>{
@@ -541,11 +630,16 @@ $("nav-toggle").addEventListener("click",()=>{
 $("nav-close").addEventListener("click",()=>closeNav(true));
 window.addEventListener("keydown",event=>{if(event.key === "Escape" && $("sidebar").classList.contains("open"))closeNav(true);});
 window.addEventListener("resize",()=>{if(innerWidth>=1024)closeNav();});
-window.addEventListener("hashchange",()=>route());
+window.addEventListener("hashchange", () => {
+  if (!location.hash.startsWith("#login=")) return route();
+  if (!state.token) return restoreSession();
+  history.replaceState(null,"",location.pathname+"#instances");
+  route();
+});
 window.addEventListener("beforeunload",event=>{if(state.executing){event.preventDefault();event.returnValue="";}});
 $("refresh").addEventListener("click",()=>busy($("refresh"),refresh));
 $("add-account").addEventListener("click",()=>openAccount());
-for(const id of ["account-filter","state-filter","protection-filter"])$(id).addEventListener("change",renderInventory);
+for(const id of filters)$(id).addEventListener("change",renderInventory);
 $("machine-search").addEventListener("input",renderInventory);
 $("refresh-requests").addEventListener("click",()=>busy($("refresh-requests"),loadRequests));
 $("request-search").addEventListener("input",renderRequests);
@@ -556,17 +650,38 @@ $("wrap-output").addEventListener("click",()=>{const wrap=$("output").classList.
 $("copy-output").addEventListener("click",()=>confirmAction(translate("复制本次输出"),[translate("输出可能包含敏感内容，将写入系统剪贴板。请确认当前通道适合复制。")],async()=>{await navigator.clipboard.writeText(state.output?.result?.[state.channel] || "");notice(translate("已复制当前通道输出。"),"success");},translate("复制当前通道")));
 
 // Language changes only redraw local UI; no API call or target reselection.
-window.addEventListener("igw:languagechange", () => {
-  if (!state.token) return;
+function accountOptions() {
   const filter = $("account-filter"), previous = filter.value;
   filter.replaceChildren(new Option(translate("全部账号"), ""), ...state.accounts.map(a => new Option(a.alias + " · " + a.id.slice(-6), a.id)));
-  filter.value = previous;
+  filter.value = previous || "";
+  if (!filter.value) filter.selectedIndex = 0;
+}
+window.addEventListener("igw:languagechange", () => {
+  if (!state.token) return;
+  accountOptions();
   renderAccounts(); renderInventory(); renderTarget(); renderRequests(); renderProtections(); renderResume();
   if (state.output) renderResult();
   else if (!state.executing) renderOutput();
 });
 
-(async()=>{
+$("copy-up").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText("igw up");
+    setText($("copy-up").lastElementChild,translate("已复制"));
+  } catch { feedback("login-error",translate("请手动复制命令。")); }
+};
+window.addEventListener("keydown", event => {
+  if (!state.token || document.querySelector("dialog[open]") || event.isComposing) return;
+  if (event.key === "/" && !$("page-instances").hidden && !event.target.matches("input,textarea,select")) {
+    event.preventDefault();
+    $("machine-search").focus();
+  }
+  if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && event.target === $("command") && !$("execute").disabled) {
+    event.preventDefault();
+    $("exec-form").requestSubmit();
+  }
+});
+async function restoreSession() {
   const ticket=location.hash.startsWith("#login=") ? location.hash.slice(7) : null;
   if(ticket)history.replaceState(null,"",location.pathname+"#instances");
   try{
@@ -574,4 +689,7 @@ window.addEventListener("igw:languagechange", () => {
     if(response.ok)await enterConsole((await response.json()).csrf);
     else if(ticket)feedback("login-error",translate("登录链接已失效，请重新运行 igw open。"));
   }catch(_){feedback("login-error",translate("无法连接本地 API，请检查本地服务和端口；请求结果可能未知。"));}
-})();
+  finally { $("login").hidden = !!state.token; }
+
+}
+document.addEventListener("DOMContentLoaded",restoreSession,{once:true});

@@ -1,7 +1,7 @@
 """Fixed-target task submission, reconciliation and one local monitor loop."""
+from contextlib import suppress
 import hashlib
 import json
-import re
 import secrets
 import shutil
 import subprocess
@@ -10,6 +10,7 @@ import threading
 import time
 
 from .errors import GatewayError
+from .files import previous_submission, submission_key
 from .gateway import fields, require, text
 from .store import now
 from .workspaces import RUNNER
@@ -26,17 +27,18 @@ def desktop_notify(task):
     try:
         if sys.platform == "darwin":
             script = "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run"
-            result = subprocess.run(["osascript", "-e", script, message, title], capture_output=True, timeout=5)
+            argv = ["osascript", "-e", script, message, title]
         elif sys.platform.startswith("linux") and shutil.which("notify-send"):
-            result = subprocess.run(["notify-send", title, message], capture_output=True, timeout=5)
+            argv = ["notify-send", title, message]
         else:
             return "unavailable"
+        result = subprocess.run(argv, capture_output=True, timeout=5)
         return "submitted" if result.returncode == 0 else "unavailable"
     except (OSError, subprocess.TimeoutExpired):
         return "unavailable"
 
 
-class Tasks:
+class Monitor:
     def __init__(self, gateway):
         self.g = gateway
         self.stop_event = threading.Event()
@@ -44,27 +46,35 @@ class Tasks:
         self.lock = threading.RLock()
 
     def start_monitor(self):
-        self.thread = threading.Thread(target=self._monitor, name="igw-task-monitor", daemon=True)
+        self.thread = threading.Thread(target=self._monitor, name=self.thread_name, daemon=True)
         self.thread.start()
 
     def close(self):
         self.stop_event.set()
         if self.thread:
-            self.thread.join(timeout=40)
+            self.thread.join(timeout=self.join_timeout)
 
     def _monitor(self):
         while not self.stop_event.is_set():
-            for row in self.g.store.rows("task"):
+            for row in self.g.store.rows(self.kind):
                 if self.stop_event.is_set():
                     return
-                if row["status"] not in TERMINAL:
-                    try:
-                        self.refresh(row["id"])
-                    except GatewayError:
-                        pass  # refresh persists unavailable; never replay a write.
+                if row["status"] in TERMINAL:
+                    self.g.tasks.notify(row)
                 else:
-                    self.notify(row)
-            self.stop_event.wait(10)
+                    self._poll(row)
+            self.stop_event.wait(self.period)
+
+
+class Tasks(Monitor):
+    kind = "task"
+    thread_name = "igw-task-monitor"
+    period = 10
+    join_timeout = 40
+
+    def _poll(self, row):
+        with suppress(GatewayError):  # refresh persists unavailable; never replay a write.
+            self.refresh(row["id"])
 
     def get(self, ident):
         row = self.g.store.get("task", text(ident, 100))
@@ -84,100 +94,85 @@ class Tasks:
         if row.get("source") == "external":
             require(action in ("status", "logs"), "external_task_readonly", 409)
             argv = ["python3", "-c", RUNNER, "watch-" + action]
-        result = self.g.execute({"target": {"bindingId": row["bindingId"]},
-                                 "argv": argv, "timeoutSeconds": 15,
-                                 "stdin": json.dumps({**spec, "root": workspace["remoteRoot"],
-                                                       "fileRoot": self.g.settings()["fileRoot"], **extra})})
-        require(result["outcome"] == "SUCCEEDED" and not result["result"]["truncated"], "task_query_failed", 502)
-        try:
-            value = json.loads(result["result"]["stdout"])
-        except ValueError:
-            raise GatewayError("task_query_failed", 502) from None
-        require(isinstance(value, dict) and "runnerError" not in value, "task_query_failed", 502)
-        return value
+        spec.update(root=workspace["remoteRoot"], fileRoot=self.g.settings()["fileRoot"])
+        return self.g.workspaces.guest_json(row["bindingId"], argv, "task_query_failed",
+                                            timeoutSeconds=15, stdin=json.dumps({**spec, **extra}))
 
     def watch(self, body, submission_id):
         fields(body, ("workspaceId", "statusPath", "stdoutPath", "stderrPath"))
-        require(isinstance(submission_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{8,100}", submission_id), "submission_id_required")
-        digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
-        with self.lock:
-            previous = next((t for t in self.g.store.rows("task") if t.get("submissionId") == submission_id), None)
-            if previous:
-                require(previous["submissionHash"] == digest, "idempotency_conflict", 409)
-                return self.public(previous)
-            workspace = self.g.workspaces.get(body.get("workspaceId"))
-            text(body.get("statusPath"))
-            for key in ("statusPath", "stdoutPath", "stderrPath"):
-                if key in body:
-                    self.g.workspaces.file_path(workspace["id"], body[key])
-            ident = "t_" + secrets.token_hex(12)
-            row = dict(id=ident, workspaceId=workspace["id"], bindingId=workspace["bindingId"], source="external",
-                       mode="background_task", status="pending", verification="not_requested", createdAt=now(),
-                       submissionId=submission_id, submissionHash=digest, dispatch="confirmed", runner=None,
-                       encryptedSpec=self.g.store.encrypt(json.dumps({**body, "taskId": ident}), ident))
-            binding = self.g.store.get("binding", workspace["bindingId"])
-            row.update(accountId=binding["accountId"], machineId=binding["machineId"])
-            self.g.store.put("task", ident, row)
-            return self.refresh(ident)
+        return self._register(body, submission_key(submission_id), external=True)
 
     def submit(self, body, submission_id):
-        with self.lock:
-            return self._submit(body, submission_id)
-
-    def _submit(self, body, submission_id):
-        fields(body, ("workspaceId", "argv", "preflightArgv", "verifyArgv", "resumeArgv", "cwd", "expectedCommit", "mode"))
+        commands = ("argv", "preflightArgv", "verifyArgv", "resumeArgv")
+        fields(body, ("workspaceId", "cwd", "expectedCommit", "mode", *commands))
         require(body.get("mode", "background_task") == "background_task", "invalid_task_mode")
-        require(isinstance(submission_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{8,100}", submission_id), "submission_id_required")
-        for key in ("argv", "preflightArgv", "verifyArgv", "resumeArgv"):
+        submission_key(submission_id)
+        for key in commands:
             if key in body:
                 argv = body[key]
-                require(isinstance(argv, list) and 0 < len(argv) <= 1024 and sum(len(text(a, 65536, empty=True).encode()) + 1 for a in argv) < 65536)
-                require(bool(argv[0]))
+                require(isinstance(argv, list) and 0 < len(argv) <= 1024)
+                require(sum(len(text(arg, 65536, empty=True).encode()) + 1 for arg in argv) < 65536 and argv[0])
         require("argv" in body)
+        return self._register(body, submission_id)
+
+    def _register(self, body, submission_id, *, external=False):
         digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+        store = self.g.store
         with self.lock:
-            previous = next((t for t in self.g.store.rows("task") if t.get("submissionId") == submission_id), None)
+            previous = previous_submission(store.rows("task"), submission_id, submissionHash=digest)
             if previous:
-                require(previous["submissionHash"] == digest, "idempotency_conflict", 409)
                 return self.public(previous)  # GET status to reconcile, never repeat start.
             workspace = self.g.workspaces.get(body.get("workspaceId"))
-            probe = self.g.workspaces.probe(workspace, cwd=body.get("cwd", "."))
-            if "expectedCommit" in body:
-                text(body["expectedCommit"], 64)
-                require(probe["git"] and probe["git"]["commit"] == body["expectedCommit"], "workspace_commit_changed", 409)
             ident = "t_" + secrets.token_hex(12)
-            runner = workspace["remoteRoot"] + "/.igw/runner-" + hashlib.sha256(RUNNER.encode()).hexdigest()[:16] + ".py"
-            spec = {k: v for k, v in body.items() if k not in ("mode", "workspaceId")}
-            spec.update(taskId=ident)
-            if probe["git"]:
-                spec.setdefault("expectedCommit", probe["git"]["commit"])
-                if probe["git"]["inputInventoryComplete"]:
-                    spec["expectedInputHash"] = hashlib.sha256(json.dumps({"commit": probe["git"]["commit"], "dirtyInputs": probe["git"]["dirtyInputs"]}, sort_keys=True).encode()).hexdigest()
             row = dict(id=ident, workspaceId=workspace["id"], bindingId=workspace["bindingId"],
                        mode="background_task", status="pending", verification="not_requested", createdAt=now(),
-                       submissionId=submission_id, submissionHash=digest, runner=runner,
-                       observation="available", dispatch="preparing", gitBefore=probe["git"],
-                       resumeConfigured="resumeArgv" in spec, verifyConfigured="verifyArgv" in spec,
-                       preflight={"passed": True, "checkedAt": now(), "workspace": probe},
-                       encryptedSpec=self.g.store.encrypt(json.dumps(spec), ident))
-            binding = self.g.store.get("binding", workspace["bindingId"])
-            row.update(accountId=binding["accountId"], machineId=binding["machineId"])
-            self.g.store.put("task", ident, row)
+                       submissionId=submission_id, submissionHash=digest)
+            if external:
+                text(body.get("statusPath"))
+                for key in ("statusPath", "stdoutPath", "stderrPath"):
+                    if key in body:
+                        self.g.workspaces.file_path(workspace["id"], body[key])
+                row.update(source="external", dispatch="confirmed", runner=None)
+                spec = dict(body)
+            else:
+                spec = self._prepare(row, workspace, body)
+            binding = store.get("binding", row["bindingId"])
+            row.update(accountId=binding["accountId"], machineId=binding["machineId"],
+                       encryptedSpec=store.encrypt(json.dumps(dict(spec, taskId=ident)), ident))
+            store.put("task", ident, row)
+            return self.refresh(ident) if external else self._start(row, workspace, spec)
+
+    def _prepare(self, row, workspace, body):
+        probe = self.g.workspaces.probe(workspace, cwd=body.get("cwd", "."))
+        git = probe["git"]
+        if "expectedCommit" in body:
+            text(body["expectedCommit"], 64)
+            require(git and git["commit"] == body["expectedCommit"], "workspace_commit_changed", 409)
+        spec = {k: v for k, v in body.items() if k not in ("mode", "workspaceId")}
+        if git:
+            spec["expectedCommit"] = git["commit"]
+            if git["inputInventoryComplete"]:
+                inputs = {k: git[k] for k in ("commit", "dirtyInputs")}
+                spec["expectedInputHash"] = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+        runner = workspace["remoteRoot"] + "/.igw/runner-" + hashlib.sha256(RUNNER.encode()).hexdigest()[:16] + ".py"
+        row.update(observation="available", dispatch="preparing", gitBefore=git, runner=runner,
+                   resumeConfigured="resumeArgv" in spec, verifyConfigured="verifyArgv" in spec,
+                   preflight={"passed": True, "checkedAt": now(), "workspace": probe})
+        return spec
+
+    def _start(self, row, workspace, spec):
+        ident, runner = row["id"], row["runner"]
         try:
             if "preflightArgv" in spec:
                 result = self.g.workspaces.execute(workspace["id"], {"argv": spec["preflightArgv"], "cwd": spec.get("cwd", ".")})
                 row["preflight"]["exitCode"] = result["result"]["exitCode"]
                 row["preflight"]["passed"] = result["outcome"] == "SUCCEEDED" and not result["result"]["truncated"]
                 require(row["preflight"]["passed"], "task_preflight_failed", 409)
-            self.g.execute({"target": {"bindingId": row["bindingId"]}, "argv": ["python3", "-c",
-                            "import pathlib,sys; r=pathlib.Path(sys.argv[1]); p=r/'.igw'; assert p.resolve()==p; p.mkdir(exist_ok=True,mode=0o700)", workspace["remoteRoot"]]})
-            self.g.workspaces.probe(workspace, path=runner)
+            self.g.workspaces.probe(workspace, path=runner, prepareRunner=True)
             self.g.file({"bindingId": row["bindingId"]}, runner, RUNNER.encode())
             row.update(dispatch="unknown")
             self.g.store.put("task", ident, row)  # Persist before the non-idempotent request.
-            result = self.call(row, "start")
-            row.update({k: v for k, v in result.items() if k in ("status", "verification", "phase", "exitCode", "gitBefore", "gitAfter", "startedAt", "finishedAt", "error")})
-            row.update(dispatch="confirmed", lastObservedAt=now(), observedAt=time.time())
+            self._record(row, self.call(row, "start"), started=True)
         except GatewayError as exc:
             row.update(observation="unavailable", error=exc.code)
             if row["dispatch"] == "preparing":
@@ -185,24 +180,27 @@ class Tasks:
         self.g.store.put("task", ident, row)
         return self.public(row)
 
+    @staticmethod
+    def _record(row, state, *, started=False):
+        allowed = ("status", "verification", "phase", "exitCode", "gitBefore", "gitAfter", "startedAt", "finishedAt", "error")
+        if not started:
+            require(state.get("status") in ("pending", "running", *TERMINAL), "invalid_task_state", 502)
+            allowed += ("verificationEvidence", "terminationScope", "externalResourcesUnverified")
+            row.pop("error", None)  # A recovered observation clears a transient failure.
+        row.update((k, state[k]) for k in allowed if k in state)
+        row.update(observation="available", lastObservedAt=now(), observedAt=time.time())
+        if started or state.get("error") != "task_not_found":
+            row["dispatch"] = "confirmed"
+
     def refresh(self, ident):
-        # Serialize short control calls with notifications and cancellation.
         with self.lock:
             row = self.get(ident)
-            if row["status"] in TERMINAL:
-                self.notify(row)
-                return self.public(row)
-            try:
-                state = self.call(row, "status")
-                require(state.get("status") in ("pending", "running", *TERMINAL), "invalid_task_state", 502)
-                row.pop("error", None)  # A recovered observation must not retain a transient network failure.
-                row.update({k: v for k, v in state.items() if k in ("status", "verification", "verificationEvidence", "phase", "exitCode", "gitBefore", "gitAfter", "startedAt", "finishedAt", "error", "terminationScope", "externalResourcesUnverified")})
-                row.update(observation="available", lastObservedAt=now(), observedAt=time.time())
-                if state.get("error") != "task_not_found":
-                    row["dispatch"] = "confirmed"
-            except GatewayError as exc:
-                row.update(observation="unavailable", error=exc.code)
-            self.g.store.put("task", ident, row)
+            if row["status"] not in TERMINAL:
+                try:
+                    self._record(row, self.call(row, "status"))
+                except GatewayError as exc:
+                    row.update(observation="unavailable", error=exc.code)
+                self.g.store.put("task", ident, row)
             self.notify(row)
             return self.public(row)
 
@@ -227,17 +225,12 @@ class Tasks:
         key = "resumeArgv" if action == "resume" else "verifyArgv"
         require(key in spec, "checkpoint_resume_not_configured" if action == "resume" else "verification_not_configured", 409)
         require(row["status"] in TERMINAL, "task_still_running", 409)
-        body = dict(workspaceId=row["workspaceId"], argv=spec[key], cwd=spec.get("cwd", "."))
-        if action == "verify":
-            body.update(argv=["python3", "-c", "pass"], verifyArgv=spec[key])
-        if "expectedCommit" in spec:
-            body["expectedCommit"] = spec["expectedCommit"]
-        if "preflightArgv" in spec:
-            body["preflightArgv"] = spec["preflightArgv"]
-        if action == "resume" and "verifyArgv" in spec:
-            body["verifyArgv"] = spec["verifyArgv"]
+        body = {k: spec[k] for k in ("expectedCommit", "preflightArgv", "verifyArgv") if k in spec}
+        body.update(workspaceId=row["workspaceId"], cwd=spec.get("cwd", "."))
         if action == "resume":
-            body["resumeArgv"] = spec[key]
+            body.update(argv=spec[key], resumeArgv=spec[key])
+        else:
+            body["argv"] = ["python3", "-c", "pass"]
         result = self.submit(body, submission_id)
         child = self.get(result["id"])
         child.update(parentTaskId=ident, attempt=row.get("attempt", 1) + 1)
